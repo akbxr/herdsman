@@ -46,13 +46,13 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @Composable
-fun ScreenScreen(api: Api, herd: Herd?) {
+fun ScreenScreen(api: Api, herd: Herd?, onBack: () -> Unit) {
     // Only the herdr CLI runs: no window to picture.
-    if (herd != null && !herd.app) NoWindow() else WindowPicture(api, herd)
+    if (herd != null && !herd.app) NoWindow(onBack) else WindowPicture(api, herd, onBack)
 }
 
 @Composable
-private fun WindowPicture(api: Api, herd: Herd?) {
+private fun WindowPicture(api: Api, herd: Herd?, onBack: () -> Unit) {
     var picture by remember { mutableStateOf<Bitmap?>(null) }
     var takenAt by remember { mutableLongStateOf(0L) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -79,9 +79,10 @@ private fun WindowPicture(api: Api, herd: Herd?) {
 
     Column(Modifier.fillMaxSize()) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 20.dp),
+            Modifier.fillMaxWidth().padding(start = 4.dp, end = 12.dp, top = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            BackKey(onBack)
             Column(Modifier.weight(1f)) {
                 Text("The Mac's window", style = Type.title, color = Ink.text)
                 val age = if (takenAt == 0L) "Taking a picture…" else "Pictured ${((now - takenAt) / 1000).coerceAtLeast(0)}s ago · pinch to zoom"
@@ -96,7 +97,7 @@ private fun WindowPicture(api: Api, herd: Herd?) {
         val spaces = tabs.map { it.spaceId }.distinct()
         if (tabs.isNotEmpty()) {
             Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 12.dp),
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -167,11 +168,15 @@ private fun WindowPicture(api: Api, herd: Herd?) {
 
 /** The Screen tab without the Herdr app: a calm note, not an error. */
 @Composable
-fun NoWindow() {
-    Column(Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 20.dp)) {
-        Text("The Mac's window", style = Type.title, color = Ink.text)
-        Text("The Herdr app isn't running", style = Type.small, color = Ink.dust)
-        Spacer(Modifier.height(16.dp))
-        Hint("The Screen tab shows the Herdr app's window; herdr CLI has none. Its panes are on the Herd tab.")
+fun NoWindow(onBack: () -> Unit = {}) {
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.padding(start = 4.dp, end = 20.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            BackKey(onBack)
+            Column {
+                Text("The Mac's window", style = Type.title, color = Ink.text)
+                Text("The Herdr app isn't running", style = Type.small, color = Ink.dust)
+            }
+        }
+        Box(Modifier.padding(16.dp)) { Hint("This shows the Herdr app's window; the herdr CLI has none. Its panes are in the herd.") }
     }
 }

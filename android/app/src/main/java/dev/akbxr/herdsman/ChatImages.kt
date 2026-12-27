@@ -6,26 +6,26 @@ import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -33,34 +33,62 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
-/** Pixels on the longer side: a picture in a bubble, and in the viewer. */
+/** Pixels on the longer side: among others, on its own in the chat, and in the viewer. */
 const val THUMB_PX = 640
+const val LARGE_PX = 1080
 const val FULL_PX = 2048
 
 /**
- * The pictures of your messages, from the Mac (GET /api/image): by id, at
- * most [px] on the longer side. Null: it can't be had (gone from the Mac).
+ * A picture or a video in the conversation: yours, one a tool looked at, or
+ * a file an answer names. [w]×[h]: its size, 0 not known; [ms]: a video's
+ * length; [heavy]: its file doesn't come as fast as it plays, from afar.
+ */
+data class ChatMedia(val id: String, val video: Boolean = false, val name: String = "", val w: Int = 0, val h: Int = 0, val ms: Long = 0, val heavy: Boolean = false) {
+    companion object {
+        /** An item's media; from a Mac before it sent them, the pictures of your messages. */
+        fun listFrom(item: JSONObject): List<ChatMedia> {
+            item.optJSONArray("media")?.let { a ->
+                return (0 until a.length()).map { i ->
+                    val m = a.getJSONObject(i)
+                    ChatMedia(m.getString("id"), m.optString("kind") == "video", m.optString("name"), m.optInt("w"), m.optInt("h"), m.optLong("ms"), m.optBoolean("heavy"))
+                }
+            }
+            return item.optJSONArray("images")?.let { a -> (0 until a.length()).map { ChatMedia(a.getString(it)) } } ?: emptyList()
+        }
+    }
+}
+
+/**
+ * Where a video plays from: its address and what the request must carry.
+ * [light]: a lighter one the Mac makes while it is watched, not the file.
+ */
+data class MediaStream(val url: String, val headers: Map<String, String>, val light: Boolean = false)
+
+/**
+ * The chat's pictures, from the Mac (GET /api/image): by id, at most [px]
+ * on the longer side; of a video, a still. Null: it can't be had (gone from
+ * the Mac).
  */
 interface ChatImages {
     fun cached(id: String, px: Int): Bitmap?
     suspend fun load(id: String, px: Int): Bitmap?
+    /** Where a video can be played from, the best first. */
+    fun streams(m: ChatMedia): List<MediaStream> = emptyList()
 }
 
 val LocalChatImages = staticCompositionLocalOf<ChatImages?> { null }
@@ -79,6 +107,8 @@ class ChatImageLoader(private val api: Api) : ChatImages {
         val bytes = runCatching { api.image(id, px) }.getOrNull() ?: return null
         return withContext(Dispatchers.Default) { decodeSampled(bytes, px) }?.also { cache.put("$id@$px", it) }
     }
+
+    override fun streams(m: ChatMedia) = api.mediaStreams(m)
 }
 
 /** Decodes at the smallest power-of-two step that keeps [maxPx] on the longer side. */
@@ -91,11 +121,11 @@ fun decodeSampled(bytes: ByteArray, maxPx: Int): Bitmap? {
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
 }
 
-private enum class Loading { Waiting, Done, Failed }
+internal enum class Loading { Waiting, Done, Failed }
 
 /** A picture by id, at [px]: what it is so far. */
 @Composable
-private fun rememberPicture(id: String, px: Int): Pair<Bitmap?, Loading> {
+internal fun rememberPicture(id: String, px: Int): Pair<Bitmap?, Loading> {
     val source = LocalChatImages.current
     var bitmap by remember(id, px) { mutableStateOf(source?.cached(id, px)) }
     var state by remember(id, px) { mutableStateOf(if (bitmap != null) Loading.Done else if (source == null) Loading.Failed else Loading.Waiting) }
@@ -109,14 +139,16 @@ private fun rememberPicture(id: String, px: Int): Pair<Bitmap?, Loading> {
 }
 
 /**
- * The pictures in a message: one as it is shaped (within 220×280), more as
- * squares two to a row. Tap one to see it whole.
+ * The pictures and videos in a message of yours: one as it is shaped, more
+ * as squares two to a row. Tap one to see it whole.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ChatPictures(ids: List<String>, onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
-    if (ids.size == 1) {
-        Picture(ids[0], single = true, onOpen = onOpen, modifier = modifier)
+fun ChatPictures(media: List<ChatMedia>, onOpen: (ChatMedia) -> Unit, modifier: Modifier = Modifier) {
+    if (media.size == 1) {
+        val m = media[0]
+        val (w, h) = shape(m, rememberPicture(m.id, THUMB_PX).first, 230.dp, 280.dp)
+        MediaTile(m, w, h, THUMB_PX, onOpen, modifier)
         return
     }
     FlowRow(
@@ -124,100 +156,109 @@ fun ChatPictures(ids: List<String>, onOpen: (String) -> Unit, modifier: Modifier
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
         maxItemsInEachRow = 2,
-    ) { ids.forEach { Picture(it, single = false, onOpen = onOpen) } }
+    ) { media.forEach { MediaTile(it, 108.dp, 108.dp, THUMB_PX, onOpen) } }
 }
 
+/** What the agent's tools looked at: a row of small ones, under the calls. */
 @Composable
-private fun Picture(id: String, single: Boolean, onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
-    val (bitmap, state) = rememberPicture(id, THUMB_PX)
-    val shape = RoundedCornerShape(10.dp)
-    val (w, h) = when {
-        !single -> 108.dp to 108.dp
-        bitmap != null -> fit(bitmap.width, bitmap.height, 220.dp, 280.dp)
-        else -> 220.dp to 140.dp
+fun MediaStrip(media: List<ChatMedia>, onOpen: (ChatMedia) -> Unit, modifier: Modifier = Modifier) {
+    LazyRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(media, key = { it.id }) { m ->
+            val (w, h) = row(m, rememberPicture(m.id, THUMB_PX).first, 104.dp, 60.dp, 190.dp)
+            MediaTile(m, w, h, THUMB_PX, onOpen)
+        }
     }
-    when {
-        bitmap != null -> Image(
-            bitmap.asImageBitmap(),
-            contentDescription = "Picture, tap to open",
-            contentScale = if (single) ContentScale.Fit else ContentScale.Crop,
-            modifier = modifier
-                .size(w, h)
-                .clip(shape)
-                .background(TermBg)
-                .clickable(role = Role.Image, onClickLabel = "Open the picture") { onOpen(id) },
-        )
-        state == Loading.Failed -> Box(
-            modifier.size(if (single) 160.dp else w, if (single) 56.dp else h).clip(shape).background(Ink.night),
-            contentAlignment = Alignment.Center,
-        ) { Text("Picture not available", style = Type.small.copy(fontSize = 11.sp), color = Ink.dust) }
-        // On its way: a shimmer the shape it will take (darker than the bubble it sits in).
-        else -> Box(modifier.size(w, h).clip(shape).shimmerBackground(Ink.night, Ink.rule))
-    }
-}
-
-/** A w×h picture's size within maxW×maxH, keeping its shape; a thin strip stays tall enough to tap. */
-private fun fit(w: Int, h: Int, maxW: Dp, maxH: Dp): Pair<Dp, Dp> {
-    val scale = minOf(maxW.value / w, maxH.value / h)
-    return (w * scale).coerceAtLeast(56f).dp to (h * scale).coerceAtLeast(40f).dp
 }
 
 /**
- * A picture over everything: pinch to zoom, drag when zoomed, double-tap to
- * zoom in or back, tap (unzoomed) or ✕ to close.
+ * The files an answer names: one as wide as the chat allows, more side by
+ * side at one height, each over its file's name.
  */
 @Composable
-fun PictureViewer(id: String, onDismiss: () -> Unit) {
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        val thumb = LocalChatImages.current?.cached(id, THUMB_PX)
-        val (full, state) = rememberPicture(id, FULL_PX)
-        val bitmap = full ?: thumb
-        var scale by remember { mutableFloatStateOf(1f) }
-        var offset by remember { mutableStateOf(Offset.Zero) }
-        var size by remember { mutableStateOf(IntSize.Zero) }
-        fun bounded(o: Offset): Offset {
-            val mx = (scale - 1f) * size.width / 2f
-            val my = (scale - 1f) * size.height / 2f
-            return Offset(o.x.coerceIn(-mx, mx), o.y.coerceIn(-my, my))
-        }
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.95f)).onSizeChanged { size = it }) {
-            when {
-                bitmap != null -> Image(
-                    bitmap.asImageBitmap(),
-                    contentDescription = "Picture",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                scale = (scale * zoom).coerceIn(1f, 6f)
-                                offset = if (scale == 1f) Offset.Zero else bounded(offset + pan)
-                            }
-                        }
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onDoubleTap = {
-                                    if (scale > 1f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f
-                                },
-                                onTap = { if (scale == 1f) onDismiss() },
-                            )
-                        }
-                        .graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y },
-                )
-                state == Loading.Failed -> Text("This picture isn't on the Mac any more.", style = Type.body, color = Ink.dust, modifier = Modifier.align(Alignment.Center))
-                else -> ShimmerText("Loading the picture…", Type.small, base = Ink.dust, light = Ink.text, modifier = Modifier.align(Alignment.Center))
-            }
-            Box(
-                Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(8.dp)
-                    .size(48.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(Color.Black.copy(alpha = 0.5f))
-                    .clickable(role = Role.Button, onClickLabel = "Close", onClick = onDismiss),
-                contentAlignment = Alignment.Center,
-            ) { Icon(Icons.Filled.Close, contentDescription = "Close the picture", tint = Color.White) }
+fun MediaShown(media: List<ChatMedia>, onOpen: (ChatMedia) -> Unit, modifier: Modifier = Modifier) {
+    if (media.size == 1) {
+        val m = media[0]
+        val room = (LocalConfiguration.current.screenWidthDp - 32).coerceAtLeast(120).dp
+        val (w, h) = shape(m, rememberPicture(m.id, LARGE_PX).first, room, 380.dp)
+        Named(m, w, modifier) { MediaTile(m, w, h, LARGE_PX, onOpen) }
+        return
+    }
+    LazyRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        items(media, key = { it.id }) { m ->
+            val (w, h) = row(m, rememberPicture(m.id, THUMB_PX).first, 190.dp, 96.dp, 290.dp)
+            Named(m, w) { MediaTile(m, w, h, THUMB_PX, onOpen) }
         }
     }
+}
+
+@Composable
+private fun Named(m: ChatMedia, width: Dp, modifier: Modifier = Modifier, tile: @Composable () -> Unit) {
+    Column(modifier.width(width)) {
+        tile()
+        if (m.name.isNotEmpty()) Text(
+            m.name, style = Type.small.copy(fontSize = 12.sp), color = Ink.dust, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 5.dp, start = 2.dp),
+        )
+    }
+}
+
+/** One picture or video: its shape held while it loads, a video with ▶ and its length. */
+@Composable
+private fun MediaTile(m: ChatMedia, w: Dp, h: Dp, px: Int, onOpen: (ChatMedia) -> Unit, modifier: Modifier = Modifier) {
+    val (bitmap, state) = rememberPicture(m.id, px)
+    val what = (if (m.video) "Video" else "Picture") + if (m.name.isEmpty()) "" else " ${m.name}"
+    val gone = state == Loading.Failed && !m.video  // a video plays without its still
+    Box(
+        modifier
+            .size(w, h)
+            .clip(RoundedCornerShape(12.dp))
+            .then(if (state == Loading.Waiting) Modifier.shimmerBackground(Ink.well, Ink.rule) else Modifier.background(Ink.well))
+            .then(
+                if (gone) Modifier else Modifier.clickable(role = Role.Image, onClickLabel = if (m.video) "Play the video" else "Open the picture") { onOpen(m) },
+            )
+            .semantics { contentDescription = what },
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            bitmap != null -> Image(bitmap.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            gone -> Text("Not on the Mac any more", style = Type.small.copy(fontSize = 11.sp, lineHeight = 14.sp), color = Ink.dust, modifier = Modifier.padding(8.dp))
+        }
+        if (m.video) {
+            val small = h < 130.dp
+            Box(
+                Modifier.size(if (small) 34.dp else 52.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)),
+                contentAlignment = Alignment.Center,
+            ) { Icon(Glyph.Play, contentDescription = null, tint = Color.White, modifier = Modifier.size(if (small) 15.dp else 22.dp)) }
+            if (m.ms > 0) Text(
+                clock(m.ms), style = Type.small.copy(fontSize = 11.sp, lineHeight = 14.sp), color = Color.White,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha = 0.6f)).padding(horizontal = 5.dp, vertical = 1.dp),
+            )
+        }
+    }
+}
+
+/** "0:07", "12:30", "1:02:03". */
+fun clock(ms: Long): String {
+    val s = (ms + 500) / 1000
+    return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+}
+
+/** Its size in pixels: as the Mac says, else as loaded, else a wide screen's. */
+private fun pixels(m: ChatMedia, b: Bitmap?): Pair<Int, Int> = when {
+    m.w > 0 && m.h > 0 -> m.w to m.h
+    b != null -> b.width to b.height
+    else -> 1600 to 900
+}
+
+/** Its size within maxW×maxH, keeping its shape; a small one grows at most to twice its pixels, a thin strip stays tall enough to tap. */
+private fun shape(m: ChatMedia, b: Bitmap?, maxW: Dp, maxH: Dp): Pair<Dp, Dp> {
+    val (w, h) = pixels(m, b)
+    val scale = minOf(maxW.value / w, maxH.value / h, 2f)
+    return (w * scale).coerceAtLeast(56f).dp to (h * scale).coerceAtLeast(44f).dp
+}
+
+/** Its size in a row [high]: as wide as its shape makes it, within reason. */
+private fun row(m: ChatMedia, b: Bitmap?, high: Dp, minW: Dp, maxW: Dp): Pair<Dp, Dp> {
+    val (w, h) = pixels(m, b)
+    return (high * (w.toFloat() / h)).coerceIn(minW, maxW) to high
 }

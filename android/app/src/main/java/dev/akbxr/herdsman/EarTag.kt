@@ -6,7 +6,6 @@ import androidx.compose.animation.core.keyframes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,6 +28,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
 
 fun State.tagColor(): Color = when (this) {
     State.NeedsYou -> Ink.yellow
@@ -75,7 +78,44 @@ private fun tagPath(w: Float, h: Float): Path {
  */
 @Composable
 fun EarTag(agent: Agent, width: Dp = 58.dp, modifier: Modifier = Modifier) {
-    val color = agent.state.tagColor()
+    Tag(agent, width, agent.state.tagColor(), modifier) {
+        Text(
+            agent.tagNumber,
+            style = if (agent.tagNumber.length > 4) Type.tagSmall else Type.tag,
+            color = Ink.night, textAlign = TextAlign.Center, maxLines = 1,
+        )
+    }
+}
+
+/**
+ * A terminal in the herd and in its heading: a small tag with its program's
+ * initial. Grey, and a dot for what it does (blue works, green is done);
+ * yellow all over when it needs you, so that one is found at a glance.
+ */
+@Composable
+fun AgentMark(agent: Agent, modifier: Modifier = Modifier, width: Dp = 30.dp) {
+    val needs = agent.state == State.NeedsYou
+    Box(modifier.size(width + 5.dp, width * HEIGHT + 2.dp)) {
+        Tag(agent, width, if (needs) Ink.yellow else Mark) {
+            Text(
+                if (agent.isShell) ">_" else agent.app.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "?",
+                style = Type.tagSmall.copy(fontSize = 11.sp, letterSpacing = if (agent.isShell) (-1).sp else 0.sp),
+                color = if (needs) Ink.night else if (agent.state == State.Idle) Ink.dust else Ink.text,
+                textAlign = TextAlign.Center, maxLines = 1,
+            )
+        }
+        val dot = when (agent.state) { State.Working -> Ink.blue; State.Done -> Ink.mint; else -> null }
+        if (dot != null) Box(
+            Modifier.align(Alignment.BottomEnd).size(13.dp).clip(CircleShape).background(Ink.night),
+            contentAlignment = Alignment.Center,
+        ) { if (agent.state == State.Working) PulseDot(dot, size = 8.dp) else Box(Modifier.size(8.dp).clip(CircleShape).background(dot)) }
+    }
+}
+
+private val Mark = Color(0xFF2E313B)  // a tag at rest
+
+@Composable
+private fun Tag(agent: Agent, width: Dp, color: Color, modifier: Modifier = Modifier, stamp: @Composable () -> Unit) {
     val angle = remember(agent.terminal) { Animatable(0f) }
     val context = LocalContext.current
     val animationsOn = remember {
@@ -112,25 +152,22 @@ fun EarTag(agent: Agent, width: Dp = 58.dp, modifier: Modifier = Modifier) {
             val h = size.height
             drawPath(tagPath(w, h), color)
             // Molded rim: a faint inset line around the body, like pressed plastic.
-            val inset = w * 0.075f
-            drawRoundRect(
-                color = Color.Black.copy(alpha = 0.14f),
-                topLeft = Offset(inset, w * BODY_TOP + inset),
-                size = Size(w - inset * 2, h - w * BODY_TOP - inset * 2),
-                cornerRadius = CornerRadius(w * 0.13f),
-                style = Stroke(width = w * 0.025f),
-            )
+            if (width >= 40.dp) {
+                val inset = w * 0.075f
+                drawRoundRect(
+                    color = Color.Black.copy(alpha = 0.14f),
+                    topLeft = Offset(inset, w * BODY_TOP + inset),
+                    size = Size(w - inset * 2, h - w * BODY_TOP - inset * 2),
+                    cornerRadius = CornerRadius(w * 0.13f),
+                    style = Stroke(width = w * 0.025f),
+                )
+            }
         }
-        // Too small to stamp: the number is beside it (agent screen heading).
-        if (width >= 40.dp) Text(
-            agent.tagNumber,
-            style = if (agent.tagNumber.length > 4) Type.tagSmall else Type.tag,
-            color = Ink.night,
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-            // Centered in the body, below the neck.
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = width * (HEIGHT - BODY_TOP) / 2 - width * 0.135f),
-        )
+        // The stamp, centered in the body, below the neck.
+        Box(
+            Modifier.align(Alignment.BottomCenter).size(width, width * (HEIGHT - BODY_TOP)),
+            contentAlignment = Alignment.Center,
+        ) { stamp() }
     }
 }
 

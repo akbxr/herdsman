@@ -1,5 +1,13 @@
 package dev.akbxr.herdsman
 
+import android.app.Activity
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
@@ -38,12 +46,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.derivedStateOf
@@ -75,11 +77,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 
 internal val TermBg = Color(0xFF24283B)  // the terminal's own background (Tokyo Night Storm)
 
@@ -409,20 +418,6 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
         null -> emptyList()
     }
 
-    // Quick replies.
-    val snippetStore = remember { Snippets(context) }
-    var snippets by remember { mutableStateOf(snippetStore.load()) }
-    var editing by remember { mutableStateOf<Int?>(null) }  // -1: a new one
-    editing?.let { i ->
-        fun store(list: List<String>) { snippets = list; snippetStore.save(list); editing = null }
-        SnippetDialog(
-            initial = snippets.getOrNull(i).orEmpty(),
-            onSave = { text -> store(if (i < 0) snippets + text else snippets.toMutableList().also { it[i] = text }) },
-            onDelete = if (i < 0) null else ({ store(snippets.filterIndexed { j, _ -> j != i }) }),
-            onDismiss = { editing = null },
-        )
-    }
-
     // Picked files go up right away, so Send only has paths to pass on.
     fun add(uris: List<Uri>) {
         uris.forEach { uri ->
@@ -535,8 +530,18 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
         )
     }
 
+    // The terminal sideways over the whole screen: a pane as wide as the Mac's is readable there.
+    var wideAsked by rememberSaveable(terminal) { mutableStateOf(false) }
+    val wide = wideAsked && mode == "terminal"
+    if (wide) {
+        BackHandler { wideAsked = false }
+        Sideways()
+    }
+
     AgentContent(
         mode = mode,
+        wide = wide,
+        onWide = { wideAsked = it },
         chatAvailable = chatAvailable,
         modelChip = if (showModels) {
             { ModelChip(currentModel, dim = agentBusy != null || switchingTo != null, switching = switchingTo != null) { if (switchingTo == null) modelSheet = true } }
@@ -550,10 +555,6 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
                 null -> {}
             }
         },
-        snippets = snippets,
-        onSnippet = { text -> setMessage(if (message.isBlank()) text else message.trimEnd() + " " + text); refused = false },
-        onEditSnippet = { editing = it },
-        onAddSnippet = { editing = -1 },
         onEsc = { scope.launch { runCatching { api.keys(terminal, "esc") }.onFailure { problem = it.advice() } } },
         changesSlot = {
             ChangesView(
@@ -704,11 +705,9 @@ fun AgentContent(
     onMode: (String) -> Unit = {},
     suggestions: List<Pair<String, String>> = emptyList(),
     onPickSuggestion: (Int) -> Unit = {},
-    snippets: List<String> = emptyList(),
-    onSnippet: (String) -> Unit = {},
-    onEditSnippet: (Int) -> Unit = {},
-    onAddSnippet: () -> Unit = {},
-    onEsc: () -> Unit = {},
+    onEsc: () -> Unit = {},             // Stop, while it works
+    wide: Boolean = false,              // the terminal alone, sideways over the whole screen
+    onWide: (Boolean) -> Unit = {},
     onSearch: (() -> Unit)? = null,     // the chat's search, from the heading while Chat shows
     modelChip: (@Composable () -> Unit)? = null,  // the agent's model and thinking level, on the Chat tab (Models.kt)
     chatSlot: @Composable () -> Unit = {},
@@ -737,39 +736,44 @@ fun AgentContent(
 ) {
     val name = agent?.title ?: terminal
     Column(Modifier.fillMaxSize()) {
-        // Heading: back, the tag, its name and state, and everything else under ⋯.
-        Row(
-            Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconKey(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to the herd", tint = Ink.text) }
-            if (agent != null) {
-                EarTag(agent, width = 28.dp)
-                Spacer(Modifier.width(12.dp))
+        if (!wide) {
+            // Heading: back, what it works on, its state and place, and everything else under ⋮.
+            Row(
+                Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconKey(onClick = onBack) { Icon(Glyph.Back, contentDescription = "Back to the herd", tint = Ink.text, modifier = Modifier.size(24.dp)) }
+                if (agent != null) {
+                    AgentMark(agent)
+                    Spacer(Modifier.width(12.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(agent?.session ?: name, style = Type.title.copy(fontSize = 16.sp), color = Ink.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    // "Working · tego · Tab 2 · t3"; another machine's terminal says where:
+                    // "… · vps · Tab 2 · t3"; a herdr CLI pane its workspace: "api / Tab 2".
+                    val machine = agent?.machine ?: machineOf(terminal)
+                    Text(
+                        buildAnnotatedString {
+                            agent?.let { withStyle(SpanStyle(color = it.state.tagColor())) { append(it.state.word) } }
+                            listOfNotNull(
+                                agent?.session?.let { agent.name }, machine.ifEmpty { null },
+                                agent?.let { if (it.cli) "${it.spaceName} / Tab ${it.tabName}" else "Tab ${it.tabName}" },
+                                if (machine.isEmpty()) terminal else terminal.substringAfterLast('/'),
+                            ).forEachIndexed { i, s -> if (i > 0 || agent != null) append("  ·  "); append(s) }
+                        },
+                        style = Type.small, color = Ink.dust, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (onSearch != null && mode == "chat") {
+                    IconKey(onClick = onSearch) { Icon(Glyph.Search, contentDescription = "Search the chat", tint = Ink.text, modifier = Modifier.size(21.dp)) }
+                }
+                if (agent != null) {
+                    IconKey(onClick = onMore) { Icon(Glyph.MoreDown, contentDescription = "Split, zoom, rename, close", tint = Ink.text, modifier = Modifier.size(21.dp)) }
+                }
             }
-            Column(Modifier.weight(1f)) {
-                Text(name, style = Type.title, color = Ink.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                // Another machine's terminal says where: "Working · vps · Tab 2 · t3";
-                // a herdr CLI pane its workspace: "Working · api / Tab 2 · herdr:wF:p2".
-                val machine = agent?.machine ?: machineOf(terminal)
-                Text(
-                    listOfNotNull(
-                        agent?.state?.word, machine.ifEmpty { null },
-                        agent?.let { if (it.cli) "${it.spaceName} / Tab ${it.tabName}" else "Tab ${it.tabName}" },
-                        if (machine.isEmpty()) terminal else terminal.substringAfterLast('/'),
-                    ).joinToString("  ·  "),
-                    style = Type.small, color = agent?.state?.takeIf { it != State.Idle }?.tagColor() ?: Ink.dust, maxLines = 1,
-                )
-            }
-            if (onSearch != null && mode == "chat") {
-                IconKey(onClick = onSearch) { Icon(Icons.Filled.Search, contentDescription = "Search the chat", tint = Ink.text) }
-            }
-            if (agent != null) {
-                IconKey(onClick = onMore) { Icon(Icons.Filled.MoreVert, contentDescription = "Split, zoom, rename, close", tint = Ink.text) }
-            }
-        }
 
-        ViewTabs(mode, chatAvailable, onMode)
+            ViewTabs(mode, chatAvailable, onMode)
+        }
 
         if (mode == "chat") {
             Box(Modifier.weight(1f).fillMaxWidth()) { chatSlot() }
@@ -783,12 +787,16 @@ fun AgentContent(
             Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .padding(horizontal = if (wide) 0.dp else 8.dp)
+                .clip(RoundedCornerShape(if (wide) 0.dp else 14.dp))
                 .background(TermBg)
-                .border(1.dp, Ink.rule, RoundedCornerShape(12.dp)),
+                .then(if (wide) Modifier else Modifier.border(1.dp, Ink.rule, RoundedCornerShape(14.dp))),
         ) {
             terminalSlot()
+            if (wide) Box(
+                Modifier.align(Alignment.TopEnd).padding(8.dp).size(44.dp).clip(CircleShape).background(Ink.night.copy(alpha = 0.6f)).clickable(role = Role.Button) { onWide(false) },
+                contentAlignment = Alignment.Center,
+            ) { Icon(Glyph.Shrink, contentDescription = "Leave the full screen", tint = Ink.text, modifier = Modifier.size(18.dp)) }
             val lost = status.state == "reconnecting"
             val overlay = when {
                 status.state == "ended" -> status.reason?.replaceFirstChar { it.uppercase() } ?: "The program has ended."
@@ -826,73 +834,84 @@ fun AgentContent(
         val sizeLine = when {
             status.cols == 0 -> " "
             // herdr owns its panes' size: the phone shows it as it is.
-            isHerdrPane(terminal) -> "herdr's pane size, ${status.cols}×${status.rows} · pinch to zoom"
+            isHerdrPane(terminal) -> "${status.cols}×${status.rows}, as in herdr · pinch to zoom"
             status.driving -> "Sized for this phone · ${status.cols}×${status.rows}"
             else -> "The Mac's size, ${status.cols}×${status.rows} · type in it to fit it to this phone"
         }
-        if (mode == "terminal") Text(sizeLine, style = Type.small, color = Ink.dust, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 6.dp))
+        if (wide) return@Column
+        if (mode == "terminal") Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 10.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(sizeLine, style = Type.small, color = Ink.dust, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Row(
+                Modifier.clip(RoundedCornerShape(18.dp)).clickable(role = Role.Button) { onWide(true) }.heightIn(min = 36.dp).padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Glyph.Expand, contentDescription = null, tint = Ink.text, modifier = Modifier.size(15.dp))
+                Text("Full screen", style = Type.label, color = Ink.text, modifier = Modifier.padding(start = 7.dp))
+            }
+        }
 
         problem?.let { Notice(it, Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) }
 
-        // Attachments waiting to go with the message.
-        if (attachments.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 8.dp, end = 8.dp, top = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) { attachments.forEach { AttachmentChip(it, onRemove = { onRemove(it.id) }) } }
-        }
-
         // "/" commands and "@" files for the word being typed.
         if (suggestions.isNotEmpty()) {
-            Suggestions(suggestions, onPickSuggestion, Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp))
+            Suggestions(suggestions, onPickSuggestion, Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp))
         }
 
-        // The message box: prose, with suggestions, sent as one message.
-        Row(
-            Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 8.dp),
-            verticalAlignment = Alignment.Bottom,
+        // The message box: what goes with it, prose, then what it goes to and how.
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = if (mode == "terminal") 0.dp else 10.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Ink.pen)
+                .border(1.dp, Ink.rule, RoundedCornerShape(24.dp)),
         ) {
-            IconKey(onClick = onAttach, boxed = true) { Icon(Icons.Filled.Add, contentDescription = "Attach photos, videos or files", tint = Ink.text) }
-            Spacer(Modifier.width(6.dp))
+            if (attachments.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 10.dp, end = 10.dp, top = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) { attachments.forEach { AttachmentChip(it, onRemove = { onRemove(it.id) }) } }
+            }
             BasicTextField(
                 value = field ?: TextFieldValue(message, TextRange(message.length)),
                 onValueChange = { v -> onField?.invoke(v) ?: onMessage(v.text) },
                 textStyle = Type.body.copy(color = Ink.text),
-                cursorBrush = SolidColor(Ink.yellow),
-                maxLines = 4,
-                modifier = Modifier.weight(1f),
+                cursorBrush = SolidColor(Ink.text),
+                maxLines = 6,
+                modifier = Modifier.fillMaxWidth(),
                 decorationBox = { inner ->
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 46.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Ink.pen)
-                            .border(1.dp, Ink.rule, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                    ) {
-                        if (message.isEmpty()) Text("Message $name…", style = Type.body, color = Ink.dust.copy(alpha = 0.7f), maxLines = 1)
+                    Box(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 6.dp)) {
+                        if (message.isEmpty()) Text("Message, @files, /commands", style = Type.body, color = Ink.dust, maxLines = 1)
                         inner()
                     }
                 },
             )
-            Spacer(Modifier.width(6.dp))
             val uploading = attachments.any { !it.ready && it.error == null }
             val hasContent = message.isNotBlank() || attachments.any { it.ready }
-            when {
-                refused -> PrimaryButton("Send anyway", enabled = !sending) { onSend(true) }
-                else -> PrimaryButton(
-                    when { sending -> "Sending…"; uploading -> "Uploading…"; else -> "Send" },
-                    enabled = !sending && !uploading && hasContent,
-                ) { onSend(false) }
+            Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                RoundKey(onAttach) { Icon(Glyph.Plus, contentDescription = "Attach photos, videos or files", tint = Ink.text, modifier = Modifier.size(22.dp)) }
+                Box(Modifier.weight(1f)) { if (mode == "chat") modelChip?.invoke() }
+                // Apart from Send, so a second tap on Send never stops the agent.
+                if (mode == "chat" && agent?.state == State.Working) {
+                    RoundKey(onEsc) { Icon(Glyph.Stop, contentDescription = "Stop ${agent.title}", tint = Ink.text, modifier = Modifier.size(20.dp)) }
+                    Spacer(Modifier.width(4.dp))
+                }
+                if (refused) PrimaryButton("Send anyway", enabled = !sending) { onSend(true) }
+                else {
+                    val can = !sending && !uploading && hasContent
+                    RoundKey({ onSend(false) }, enabled = can, fill = if (can) Ink.text else Ink.rule) {
+                        Icon(
+                            Glyph.Send, contentDescription = when { sending -> "Sending"; uploading -> "Uploading"; else -> "Send" },
+                            tint = if (can) Ink.night else Ink.dust, modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
             }
         }
 
-        // The chat's quick replies, or the terminal's key bar.
-        if (mode != "terminal") SnippetRow(snippets, onSnippet, onEditSnippet, onAddSnippet, onEsc, leading = { if (mode == "chat") modelChip?.invoke() })
-        else Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 8.dp),
+        // The terminal's key bar.
+        if (mode == "terminal") Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             KEYS.forEach { (label, key) ->
@@ -914,38 +933,43 @@ fun AgentContent(
     }
 }
 
-/** Chat, Changes, Terminal: under the heading, the one showing underlined. */
+/** Chat, Changes, Terminal: under the heading, the one showing raised. */
 @Composable
 private fun ViewTabs(mode: String, chatAvailable: Boolean, onMode: (String) -> Unit) {
     val tabs = listOfNotNull("chat" to "Chat", "changes" to "Changes", "terminal" to "Terminal").filter { it.first != "chat" || chatAvailable }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 8.dp)
+            .clip(RoundedCornerShape(14.dp)).background(Ink.well).padding(3.dp),
+    ) {
         tabs.forEach { (key, label) ->
             val on = mode == key
-            Column(
+            Box(
                 Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(if (on) Ink.rule else Color.Transparent)
                     .clickable(role = Role.Tab) { onMode(key) }
-                    .padding(top = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text(label, style = Type.label, color = if (on) Ink.text else Ink.dust)
-                Spacer(Modifier.height(8.dp))
-                Box(Modifier.fillMaxWidth(0.5f).height(2.dp).clip(RoundedCornerShape(1.dp)).background(if (on) Ink.text else Color.Transparent))
-            }
+                    .semantics { selected = on },
+                contentAlignment = Alignment.Center,
+            ) { Text(label, style = Type.label, color = if (on) Ink.text else Ink.dust) }
         }
     }
-    Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.rule))
 }
 
 @Composable
-private fun IconKey(onClick: () -> Unit, boxed: Boolean = false, content: @Composable () -> Unit) {
+private fun IconKey(onClick: () -> Unit, content: @Composable () -> Unit) {
     Box(
-        Modifier
-            .size(if (boxed) 46.dp else 48.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .then(if (boxed) Modifier.background(Ink.pen).border(1.dp, Ink.rule, RoundedCornerShape(12.dp)) else Modifier)
-            .clickable(role = Role.Button, onClick = onClick),
+        Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { content() }
+}
+
+/** A round key in the message box. */
+@Composable
+private fun RoundKey(onClick: () -> Unit, enabled: Boolean = true, fill: Color = Color.Transparent, content: @Composable () -> Unit) {
+    Box(
+        Modifier.size(42.dp).clip(CircleShape).background(fill).clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) { content() }
 }
@@ -957,12 +981,12 @@ private fun AttachmentChip(a: Attachment, onRemove: () -> Unit) {
         Modifier
             .height(52.dp)
             .widthIn(max = 220.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Ink.pen)
-            .border(1.dp, if (a.error != null) Ink.red else Ink.rule, RoundedCornerShape(10.dp)),
+            .clip(RoundedCornerShape(14.dp))
+            .background(Ink.night)
+            .border(1.dp, if (a.error != null) Ink.red else Ink.rule, RoundedCornerShape(14.dp)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(52.dp).background(Ink.night), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(52.dp).background(Ink.well), contentAlignment = Alignment.Center) {
             if (a.thumb != null) {
                 Image(a.thumb.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
             } else {
@@ -986,6 +1010,25 @@ private fun AttachmentChip(a: Attachment, onRemove: () -> Unit) {
         Box(
             Modifier.fillMaxHeight().width(36.dp).clickable(role = Role.Button, onClick = onRemove),
             contentAlignment = Alignment.Center,
-        ) { Icon(Icons.Filled.Close, contentDescription = "Remove ${a.name}", tint = Ink.dust, modifier = Modifier.size(16.dp)) }
+        ) { Icon(Glyph.Close, contentDescription = "Remove ${a.name}", tint = Ink.dust, modifier = Modifier.size(16.dp)) }
+    }
+}
+
+/** Turns the screen on its side and hides the system's bars, for as long as it is shown. */
+@Composable
+private fun Sideways() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        var c = view.context
+        while (c is ContextWrapper && c !is Activity) c = c.baseContext
+        val activity = c as? Activity ?: return@DisposableEffect onDispose {}
+        val bars = WindowCompat.getInsetsController(activity.window, view)
+        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        bars.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            bars.show(WindowInsetsCompat.Type.systemBars())
+        }
     }
 }

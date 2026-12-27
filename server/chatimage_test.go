@@ -68,7 +68,7 @@ func TestChatImageBlocks(t *testing.T) {
 	items, _ = parseTree("claude", lines(`
 		{"type":"user","uuid":"1","parentUuid":null,"message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"`+b64+`"}},{"type":"text","text":"[Image #1] what is wrong here"}]}}
 	`))
-	want := []ChatItem{{ID: "1", Kind: "user", Text: "what is wrong here", Images: []string{id}}}
+	want := []ChatItem{{ID: "1", Kind: "user", Text: "what is wrong here", Images: []string{id}, Media: []ChatMedia{{ID: id, Kind: "image", W: 40, H: 30}}}}
 	if !reflect.DeepEqual(items, want) {
 		t.Errorf("claude: got %+v\nwant %+v", items, want)
 	}

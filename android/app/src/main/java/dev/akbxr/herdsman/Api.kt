@@ -391,6 +391,19 @@ class Api(val routes: Routes) {
         }
     } }
 
+    /**
+     * Where a video of the chat plays from (MediaViewer.kt): its file, or for
+     * a heavy one the Mac's lighter stream, unless this phone is on the Mac's
+     * own network. The other one is there for when the first doesn't play.
+     */
+    fun mediaStreams(m: ChatMedia): List<MediaStream> {
+        val auth = mapOf("Authorization" to "Bearer $token")
+        val at = base.trimEnd('/')
+        val file = MediaStream("$at/api/media?id=${enc(m.id)}", auth)
+        val light = MediaStream("$at/api/play.m3u8?id=${enc(m.id)}", auth, light = true)
+        return if (m.heavy && !Routes.isLocal(base)) listOf(light, file) else listOf(file, light)
+    }
+
     /** "/" in the message box: the agent's commands, custom commands and skills. */
     suspend fun commands(terminal: String): List<Command> {
         val a = call("/api/commands?terminal=" + enc(terminal)).optJSONArray("commands") ?: return emptyList()
@@ -739,6 +752,11 @@ class Pairing(context: Context) {
     var address: String
         get() = prefs.getString("address", "") ?: ""
         set(v) = prefs.edit().putString("address", v).apply()
+
+    /** The herd grouped by machine and window, not by state (HerdScreen.kt). */
+    var byPlace: Boolean
+        get() = prefs.getBoolean("by-place", false)
+        set(v) = prefs.edit().putBoolean("by-place", v).apply()
 
     /** Every way to the Mac, fastest first; a pairing from before routes: its address. */
     var routes: List<String>

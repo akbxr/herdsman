@@ -1,6 +1,7 @@
 package main
 
-// Pictures in your messages, for the phone's chat: pasted screenshots (the
+// Pictures in your messages, for the phone's chat (those the agent shows are in
+// chatmedia.go): pasted screenshots (the
 // agent writes them into the transcript as base64 image blocks) and files
 // named in the text (an attachment sent from the phone lands beside the
 // terminal and its path goes with the message; tego writes a pasted image
@@ -34,18 +35,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
 const (
 	imageMaxBytes   = 25 << 20  // the largest picture served, from a block or a file
 	imageBlockBytes = 128 << 20 // blocks' bytes kept in memory
-	imageFilesKept  = 4096      // files known by id
+	imageFilesKept  = 20000     // files and places in transcripts known by id
 	thumbBytes      = 32 << 20  // thumbnails kept
 )
 
 var imageExts = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true}
+
+// What a file's name says it is, where its bytes aren't at hand.
+var extTypes = map[string]string{".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
+	".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".mkv": "video/x-matroska"}
 
 // imageType: the picture's Content-Type, from its first bytes; "" when it isn't one.
 func imageType(head []byte) string {
@@ -63,6 +67,10 @@ type chatImage struct {
 	host  host   // the machine the file is on
 	size  int64
 	mtime time.Time
+	line  *lineRef // where it is in a transcript (chatmedia.go)
+	key   string   // with line: its blob's hash, or its base64 text's
+	w, h  int      // in pixels, 0 unknown
+	ms    int64    // a video's length
 }
 
 // lru: values by key, each with a cost, the least recently used dropped
@@ -122,7 +130,7 @@ type remoteImage struct {
 
 var images = &imageStore{blocks: newLRU(imageBlockBytes), files: newLRU(imageFilesKept), thumbs: newLRU(thumbBytes), remote: map[string]remoteImage{}}
 
-var imageIDRe = regexp.MustCompile(`^[bf][0-9a-f]{24}$`)
+var imageIDRe = regexp.MustCompile(`^[bft][0-9a-f]{24}$`)
 
 func imageID(kind string, parts ...string) string {
 	h := sha256.New()
@@ -137,7 +145,7 @@ func (s *imageStore) get(id string) (*chatImage, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	src := s.blocks
-	if strings.HasPrefix(id, "f") {
+	if id != "" && id[0] != 'b' {
 		src = s.files
 	}
 	v, ok := src.get(id)
@@ -171,44 +179,59 @@ func (s *imageStore) addBlock(mediaType, b64 string) string {
 	if mime == "" {
 		return ""
 	}
+	w, h := imageDims(data)
 	s.mu.Lock()
-	s.blocks.add(id, &chatImage{mime: mime, data: data, size: int64(len(data))}, int64(len(data)))
+	s.blocks.add(id, &chatImage{mime: mime, data: data, size: int64(len(data)), w: w, h: h}, int64(len(data)))
 	s.mu.Unlock()
 	return id
 }
 
-// imageFile checks a path named in a message: an absolute (or ~/) path,
-// no "..", a regular file (not a link, not a folder) with a picture's
-// extension, size and first bytes.
-func imageFile(p string) (*chatImage, error) {
+// imagePath checks a path named in a message: an absolute (or ~/) path, no
+// "..", a regular file (not a link, not a folder) with a picture's or a
+// video's extension and a size that can be served.
+func imagePath(p string) (string, os.FileInfo, error) {
 	for _, part := range strings.Split(filepath.ToSlash(p), "/") {
 		if part == ".." {
-			return nil, errors.New("a path with ..")
+			return "", nil, errors.New("a path with ..")
 		}
 	}
 	if strings.HasPrefix(p, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		p = home + p[1:]
 	}
 	if !filepath.IsAbs(p) {
-		return nil, errors.New("not an absolute path")
+		return "", nil, errors.New("not an absolute path")
 	}
 	p = filepath.Clean(p)
-	if !imageExts[strings.ToLower(filepath.Ext(p))] {
-		return nil, errors.New("not a picture's extension")
+	if !mediaExt(p) {
+		return "", nil, errors.New("not a picture's or a video's extension")
 	}
 	fi, err := os.Lstat(p)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if !fi.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
+		return "", nil, errors.New("not a regular file")
 	}
-	if fi.Size() == 0 || fi.Size() > imageMaxBytes {
-		return nil, errors.New("empty or too big")
+	most := int64(imageMaxBytes)
+	if videoExts[strings.ToLower(filepath.Ext(p))] {
+		most = videoMaxBytes
+	}
+	if fi.Size() == 0 || fi.Size() > most {
+		return "", nil, errors.New("empty or too big")
+	}
+	return p, fi, nil
+}
+
+// imageFile: the picture or video at a path named in a message, if that is
+// what its first bytes say.
+func imageFile(p string) (*chatImage, error) {
+	p, fi, err := imagePath(p)
+	if err != nil {
+		return nil, err
 	}
 	f, err := os.Open(p)
 	if err != nil {
@@ -217,21 +240,38 @@ func imageFile(p string) (*chatImage, error) {
 	defer f.Close()
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(f, head)
-	mime := imageType(head[:n])
-	if mime == "" {
-		return nil, errors.New("not a picture")
+	img := &chatImage{mime: mediaType(head[:n]), path: p, size: fi.Size(), mtime: fi.ModTime()}
+	switch {
+	case img.mime == "" || isVideo(img.mime) != videoExts[strings.ToLower(filepath.Ext(p))]:
+		return nil, errors.New("not a picture or a video")
+	case isVideo(img.mime):
+		img.w, img.h, img.ms = videoInfo(f, img.size)
+	default:
+		if img.w, img.h = imageDims(head[:n]); img.w == 0 { // a JPEG's size may come after its EXIF
+			more := make([]byte, min(img.size, 1<<20))
+			n, _ := f.ReadAt(more, 0)
+			img.w, img.h = imageDims(more[:n])
+		}
 	}
-	return &chatImage{mime: mime, path: p, size: fi.Size(), mtime: fi.ModTime()}, nil
+	return img, nil
 }
 
-// addFile: the id of the picture at a path named in a message; "" when it
-// isn't one (gone, a folder, not a picture).
+// addFile: the id of the picture or video at a path named in a message; ""
+// when it isn't one (gone, a folder, something else). One already known is
+// only looked at, not read again.
 func (s *imageStore) addFile(p string) string {
-	img, err := imageFile(p)
+	p, fi, err := imagePath(p)
 	if err != nil {
 		return ""
 	}
-	id := imageID("f", img.path, strconv.FormatInt(img.size, 10), strconv.FormatInt(img.mtime.UnixNano(), 10))
+	id := imageID("f", p, strconv.FormatInt(fi.Size(), 10), strconv.FormatInt(fi.ModTime().UnixNano(), 10))
+	if s.has(id) {
+		return id
+	}
+	img, err := imageFile(p)
+	if err != nil || img.size != fi.Size() || !img.mtime.Equal(fi.ModTime()) {
+		return ""
+	}
 	s.mu.Lock()
 	s.files.add(id, img, 1)
 	s.mu.Unlock()
@@ -269,13 +309,13 @@ func (s *imageStore) remoteFile(machine, p string) string {
 }
 
 // prefetch checks, in one round trip to h, the picture paths that the
-// messages you wrote among lines name and that weren't checked yet.
+// messages among lines name and that weren't checked yet.
 func (s *imageStore) prefetch(ctx context.Context, h host, lines [][]byte) {
 	var named []string
 	seen := map[string]bool{}
 	s.mu.Lock()
 	for _, l := range lines {
-		if !bytes.Contains(l, []byte(`"user"`)) {
+		if !bytes.Contains(l, []byte(`"user"`)) && !bytes.Contains(l, []byte(`"assistant"`)) {
 			continue
 		}
 		var cands []string
@@ -326,10 +366,7 @@ func (s *imageStore) prefetch(ctx context.Context, h host, lines [][]byte) {
 	}
 	for i, st := range sts {
 		if st.isFile() && !st.link && st.size > 0 && st.size <= remoteImageMax {
-			mime := "image/" + strings.TrimPrefix(strings.ToLower(path.Ext(paths[i])), ".")
-			if mime == "image/jpg" {
-				mime = "image/jpeg"
-			}
+			mime := extTypes[strings.ToLower(path.Ext(paths[i]))]
 			s.remote[h.machine+"\x00"+asked[i]] = remoteImage{now, &chatImage{mime: mime, path: paths[i], host: h, size: st.size, mtime: st.mtime}}
 		}
 	}
@@ -352,7 +389,7 @@ func remoteImagePath(ctx context.Context, h host, p string, home *string) (strin
 		}
 		p = *home + p[1:]
 	}
-	if !strings.HasPrefix(p, "/") || !imageExts[strings.ToLower(path.Ext(p))] {
+	if !strings.HasPrefix(p, "/") || !mediaExt(p) {
 		return "", false
 	}
 	return path.Clean(p), true
@@ -367,6 +404,9 @@ printf '%s\n' "$m"; head -c "$2" "$1"`
 // bytes: the picture's bytes; a file is read again, if it is still the
 // same regular file (not swapped for a link, not rewritten).
 func (img *chatImage) bytes() ([]byte, error) {
+	if img.line != nil {
+		return img.lineBytes()
+	}
 	if img.path == "" {
 		return img.data, nil
 	}
@@ -379,23 +419,16 @@ func (img *chatImage) bytes() ([]byte, error) {
 		}
 		line, data, _ := bytes.Cut(out, []byte{'\n'})
 		sec, _ := strconv.ParseInt(string(line), 10, 64)
-		if int64(len(data)) != img.size || (sec > 0 && !img.mtime.IsZero() && sec != img.mtime.Unix()) || imageType(data) == "" {
+		if int64(len(data)) != img.size || (sec > 0 && !img.mtime.IsZero() && sec != img.mtime.Unix()) || mediaType(data) == "" {
 			return nil, errors.New("the file changed")
 		}
 		return data, nil
 	}
-	f, err := os.OpenFile(img.path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := img.open()
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() || fi.Size() != img.size || !fi.ModTime().Equal(img.mtime) {
-		return nil, errors.New("the file changed")
-	}
 	data, err := io.ReadAll(io.LimitReader(f, imageMaxBytes+1))
 	if err != nil {
 		return nil, err
@@ -409,8 +442,8 @@ func (img *chatImage) bytes() ([]byte, error) {
 var (
 	// "[Image #2: /path/x.png]" (tego), "[Image #1]" (Claude Code).
 	imageMarkRe = regexp.MustCompile(`\[Image #\d+(?::\s*([^\]\n]+?))?\s*\]`)
-	// A path to a picture: /… or ~/…, without spaces.
-	imagePathRe = regexp.MustCompile("(?i)~?/[^\\s\"'<>()\\[\\]`]*\\.(?:png|jpe?g|gif|webp)")
+	// A path to a picture or a video: /… or ~/…, without spaces.
+	imagePathRe = regexp.MustCompile("(?i)~?/[^\\s\"'<>()\\[\\]`]*\\.(?:png|jpe?g|gif|webp|mp4|m4v|mov|webm|mkv)")
 	spacesRe    = regexp.MustCompile(`[ \t]{2,}`)
 )
 
@@ -479,7 +512,7 @@ func userImagesWith(text string, blockIDs []string, files func(string) string) (
 
 // GET /api/image?id=…[&w=480]: a picture of the chat; with w, scaled down
 // to fit w pixels on its longer side (when it is larger and can be decoded:
-// PNG, JPEG, GIF; WebP is sent as it is).
+// PNG, JPEG, GIF; WebP is sent as it is). Of a video, a still.
 func (s *server) image(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	if !imageIDRe.MatchString(id) {
@@ -507,22 +540,10 @@ func (s *server) image(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if data == nil {
-		full, err := img.bytes()
-		if err != nil {
+		var err error
+		if mime, data, err = img.sized(r.Context(), id, width); err != nil {
 			writeErr(w, http.StatusNotFound, err)
 			return
-		}
-		data = full
-		if img.path != "" {
-			mime = imageType(full) // a file's own bytes say
-		}
-		if width > 0 {
-			if t, ok := makeThumb(full, width); ok {
-				mime, data = t.mime, t.data
-				images.mu.Lock()
-				images.thumbs.add(fmt.Sprintf("%s@%d", id, width), t, int64(len(t.data)))
-				images.mu.Unlock()
-			}
 		}
 	}
 	w.Header().Set("Content-Type", mime)
@@ -530,6 +551,38 @@ func (s *server) image(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, max-age=86400") // an id names one picture's bytes
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Write(data)
+}
+
+// Pictures read and scaled at once: a screenshot decoded is tens of MB, and
+// a phone scrolling a chat asks for a dozen together.
+var scaleSlots = make(chan struct{}, 3)
+
+// sized: a picture, or a still of a video, scaled down to width (0: as it is).
+func (img *chatImage) sized(ctx context.Context, id string, width int) (mime string, data []byte, err error) {
+	if isVideo(img.mime) {
+		data, err = img.still(ctx) // waits for its own slot
+	}
+	select {
+	case scaleSlots <- struct{}{}:
+		defer func() { <-scaleSlots }()
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	}
+	if !isVideo(img.mime) {
+		data, err = img.bytes()
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if width > 0 {
+		if t, ok := makeThumb(data, width); ok {
+			images.mu.Lock()
+			images.thumbs.add(fmt.Sprintf("%s@%d", id, width), t, int64(len(t.data)))
+			images.mu.Unlock()
+			return t.mime, t.data, nil
+		}
+	}
+	return imageType(data), data, nil // its own bytes say
 }
 
 type thumb struct {

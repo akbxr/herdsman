@@ -3,7 +3,6 @@ package dev.akbxr.herdsman
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,7 +11,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -62,7 +64,7 @@ fun PrimaryButton(text: String, enabled: Boolean = true, modifier: Modifier = Mo
     Box(
         modifier
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(24.dp))
             .background(if (enabled) Ink.text else Ink.pen)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 12.dp),
@@ -107,7 +109,7 @@ fun Field(
             onValueChange = onValueChange,
             singleLine = true,
             textStyle = style.copy(color = Ink.text),
-            cursorBrush = SolidColor(Ink.yellow),
+            cursorBrush = SolidColor(Ink.text),
             visualTransformation = transformation ?: if (secret) PasswordVisualTransformation() else VisualTransformation.None,
             keyboardOptions = KeyboardOptions(
                 keyboardType = keyboard,
@@ -157,36 +159,11 @@ fun Notice(text: String, modifier: Modifier = Modifier, action: Pair<String, () 
     }
 }
 
-/** Two sections at the bottom; the herd carries the needs-you count. */
+/** Back to the herd, at the start of a screen's heading. */
 @Composable
-fun BottomBar(items: List<Pair<String, Boolean>>, badge: String?, onSelect: (Int) -> Unit) {
-    Column {
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.rule))
-        Row(Modifier.fillMaxWidth().height(56.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-            items.forEachIndexed { index, (label, selected) ->
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .height(56.dp)
-                        .clickable(role = Role.Tab) { onSelect(index) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(label, style = Type.label.copy(fontSize = Type.body.fontSize), color = if (selected) Ink.text else Ink.dust)
-                        if (index == 0 && badge != null) {
-                            Spacer(Modifier.width(8.dp))
-                            Box(
-                                Modifier.clip(RoundedCornerShape(6.dp)).background(Ink.yellow).padding(horizontal = 6.dp, vertical = 1.dp),
-                            ) { Text(badge, style = Type.tagSmall, color = Ink.night) }
-                        }
-                    }
-                    if (selected) {
-                        Box(
-                            Modifier.align(Alignment.TopCenter).width(28.dp).height(2.dp).background(Ink.text),
-                        )
-                    }
-                }
-            }
-        }
-    }
+fun BackKey(onClick: () -> Unit) {
+    Box(
+        Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Icon(Glyph.Back, contentDescription = "Back to the herd", tint = Ink.text, modifier = Modifier.size(24.dp)) }
 }

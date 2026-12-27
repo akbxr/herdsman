@@ -41,7 +41,7 @@
 <script src="addon-webgl.js"></script>
 <script>
 (() => {
-  const BASE = 13, MIN = 5.5;            // font px: readable, and the smallest when fitting
+  const BASE = 13, MIN = 2.5;            // font px: readable, and the smallest when fitting
   const ZMIN = 7, ZMAX = 24;             // what a pinch can choose
   // The app's bridge. Its methods only work called on the bridge object
   // itself (copied onto another object, WebView refuses them).
@@ -98,15 +98,44 @@
     return base ? { w: base.w * px / BASE, h: base.h * px / BASE } : { w: 0, h: 0 };
   }
 
+  // The largest font that shows cols columns whole. A column is a whole number
+  // of device pixels (the renderer rounds down), so that is what is chosen.
+  let advance = 0.6;   // a letter's width, in font sizes (measured with the fonts)
+  function whole(cols) {
+    const v = view(), c = cellAt(BASE), dpr = window.devicePixelRatio || 1;
+    if (!c.w || cols * c.w <= v.w + 0.5) return BASE;
+    return Math.max(MIN, Math.min(BASE, (Math.max(1, Math.floor(v.w * dpr / cols)) + 0.05) / (advance * dpr)));
+  }
+  // The smallest font a pinch goes to: the one that shows it all.
+  const smallest = () => Math.min(ZMIN, whole(real.cols));
+
   function view() { return { w: wrap.clientWidth - 12, h: wrap.clientHeight - 6 }; }
+
+  // A new font size moves xterm's own scrollbar, and the view with it, into
+  // the scrollback. Where the view was comes back once the sizes settle
+  // (turning the phone changes them a few times).
+  let place = null, placeTimer = 0;
+  function holdPlace() {
+    const b = term.buffer.active;
+    if (!place) place = { end: b.viewportY >= b.baseY, up: b.baseY - b.viewportY };
+    clearTimeout(placeTimer);
+    placeTimer = setTimeout(() => {
+      if (place.end) term.scrollToBottom(); else term.scrollToLine(Math.max(0, term.buffer.active.baseY - place.up));
+      place = null;
+      follow();
+    }, 150);
+  }
 
   // Shrinks the font until the real terminal's width fits the phone. A font
   // you pinched to stays as it is: a wider terminal then pans sideways.
   function fit() {
     const v = view(), c = cellAt(BASE);
     if (!c.w) return;
-    const px = zoom || Math.max(MIN, Math.min(BASE, Math.floor((BASE * v.w / (real.cols * c.w)) * 2) / 2));
-    if (term.options.fontSize !== px) term.options.fontSize = px;
+    const px = zoom || whole(real.cols);
+    if (term.options.fontSize !== px) {
+      holdPlace();
+      term.options.fontSize = px;
+    }
     const driving = !fixed && Math.abs(real.cols - phone.cols) <= 1 && Math.abs(real.rows - phone.rows) <= 1;
     status("size", { cols: real.cols, rows: real.rows, phoneCols: phone.cols, phoneRows: phone.rows, driving, font: px });
   }
@@ -316,13 +345,16 @@
     pinch = { d0: spread(e) || 1, z0: term.options.fontSize, scale: 1 };
   }
   function movePinch(e) {
-    pinch.scale = Math.max(ZMIN / pinch.z0, Math.min(ZMAX / pinch.z0, spread(e) / pinch.d0));
+    pinch.scale = Math.max(smallest() / pinch.z0, Math.min(ZMAX / pinch.z0, spread(e) / pinch.d0));
     termEl.style.transform = "scale(" + pinch.scale + ")";
   }
   function endPinch() {
-    const z = Math.max(ZMIN, Math.min(ZMAX, Math.round(pinch.z0 * pinch.scale * 2) / 2));
+    const raw = pinch.z0 * pinch.scale, all = whole(real.cols);
+    const z = Math.max(ZMIN, Math.min(ZMAX, Math.round(raw * 2) / 2));
     termEl.style.transform = "";
     pinch = null;
+    // Pinched down to all of it (a terminal wider than the phone): the default again.
+    if (raw <= all + 0.4 && (fixed || all < ZMIN)) { hr.zoom(0); android.onZoom(0); return; }
     if (Math.abs(z - term.options.fontSize) < 0.5) return;
     hr.zoom(z);
     android.onZoom(z);
@@ -421,6 +453,9 @@
       Promise.all(["13px JBM", "bold 13px JBM", "13px NerdSymbols"].map((f) => document.fonts.load(f).catch(() => {}))).then(() => {
         if (!base) {
           fontsReady = true;
+          const ctx = document.createElement("canvas").getContext("2d");
+          ctx.font = "100px JBM";
+          advance = ctx.measureText("W").width / 100 || advance;
           term.options.fontSize = BASE + 1;   // a change makes xterm re-measure
           term.options.fontSize = BASE;
           requestAnimationFrame(() => requestAnimationFrame(() => { measureBase(); phone = { cols: 0, rows: 0 }; measurePhone(); fit(); connect(); }));

@@ -43,11 +43,12 @@ import (
 
 // ChatItem is one thing in the conversation.
 type ChatItem struct {
-	ID     string     `json:"id,omitempty"` // stable across reads: the transcript entry it starts at
-	Kind   string     `json:"kind"`         // user, assistant, tools, note
-	Text   string     `json:"text,omitempty"`
-	Images []string   `json:"images,omitempty"` // ids for /api/image (chatimage.go)
-	Tools  []ChatTool `json:"tools,omitempty"`
+	ID     string      `json:"id,omitempty"` // stable across reads: the transcript entry it starts at
+	Kind   string      `json:"kind"`         // user, assistant, tools, note
+	Text   string      `json:"text,omitempty"`
+	Images []string    `json:"images,omitempty"` // ids for /api/image (chatimage.go), of your messages
+	Media  []ChatMedia `json:"media,omitempty"`  // pictures and videos: yours, what tools saw, what answers name (chatmedia.go)
+	Tools  []ChatTool  `json:"tools,omitempty"`
 }
 
 // ChatTool is one tool call, with a line about what it did.
@@ -125,6 +126,11 @@ func cachedChatOn(machine, path string, limit int, size int64, mtime time.Time) 
 	for _, it := range c.items {
 		for _, id := range it.Images {
 			if !images.has(id) {
+				return c, false
+			}
+		}
+		for _, m := range it.Media {
+			if !images.fresh(m.ID) {
 				return c, false
 			}
 		}
@@ -612,7 +618,7 @@ func readCodex(ctx context.Context, h host, path string, size int64, limit int) 
 		if err != nil {
 			return nil, false, nil, err
 		}
-		b := codexBuilder(lines, images.resolver(h)) // (it names no pictures by path)
+		b := codexBuilder(lines, images.resolver(h)) // (its host reads nothing back)
 		items := b.items
 		whole, capped := n >= size, n >= readMax
 		if whole || capped || len(items) >= limit {
@@ -659,34 +665,42 @@ func readLines(path string, from int64) (lines [][]byte, first, end int64, err e
 }
 
 func readLinesOn(ctx context.Context, h host, path string, from int64) (lines [][]byte, first, end int64, err error) {
+	lines, _, first, end, err = readLinesAt(ctx, h, path, from)
+	return
+}
+
+// readLinesAt: readLinesOn, with where each line starts in the file.
+func readLinesAt(ctx context.Context, h host, path string, from int64) (lines [][]byte, offs []int64, first, end int64, err error) {
 	from = max(from, 0)
 	at := max(from-1, 0) // one byte before: is from the start of a line?
 	buf, size, err := h.readAll(ctx, path, at, math.MaxInt64)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, nil, 0, 0, err
 	}
 	if at >= size {
-		return nil, from, from, nil
+		return nil, nil, from, from, nil
 	}
 	first = at
 	if from > 0 {
 		i := bytes.IndexByte(buf, '\n')
 		if i < 0 {
-			return nil, from, from, nil
+			return nil, nil, from, from, nil
 		}
 		buf, first = buf[i+1:], at+int64(i)+1
 	}
 	last := bytes.LastIndexByte(buf, '\n')
 	if last < 0 {
-		return nil, first, first, nil
+		return nil, nil, first, first, nil
 	}
 	buf, end = buf[:last+1], first+int64(last)+1
+	off := first
 	for _, l := range bytes.Split(buf, []byte("\n")) {
 		if len(bytes.TrimSpace(l)) > 0 {
-			lines = append(lines, l)
+			lines, offs = append(lines, l), append(offs, off)
 		}
+		off += int64(len(l)) + 1
 	}
-	return lines, first, end, nil
+	return lines, offs, first, end, nil
 }
 
 // tailLines returns the whole lines in the last n bytes of a file.
@@ -725,8 +739,9 @@ type block struct {
 	IsError   bool            `json:"is_error"`
 	// An image: tego writes media_type and data in the block, Anthropic's
 	// shape in a source.
-	MediaType string `json:"media_type"`
-	Data      string `json:"data"`
+	MediaType string  `json:"media_type"`
+	Data      string  `json:"data"`
+	Images    []block `json:"images"` // a result's pictures (tego)
 	Source    *struct {
 		Type      string `json:"type"`
 		MediaType string `json:"media_type"`
@@ -736,6 +751,11 @@ type block struct {
 	// of a result that say how subagents ended.
 	work     json.RawMessage
 	workText string
+	// For the pictures and videos (chatmedia.go): this block's or a result's;
+	// the file a call reads; where a call or result says files are.
+	media  []mediaBlock
+	file   string
+	places []string
 }
 
 type message struct {
@@ -751,6 +771,7 @@ type treeEntry struct {
 	note       string // compaction and the like
 	at         int    // its place among the entries read
 	when       time.Time
+	line       lineRef // where it is in the file; n 0 when not known
 	parts      []block
 	decoded    bool
 }
@@ -775,6 +796,12 @@ func (e *treeEntry) blocks() []block {
 		switch bl.Type {
 		case "tool_use":
 			bl.Text = toolDetail(bl.Input)
+			bl.file = mediaArg(bl.Input)
+			var in any
+			var all strings.Builder
+			json.Unmarshal(bl.Input, &in)
+			texts(in, &all)
+			bl.places = mediaPlaces(all.String(), true)
 			if workTools[bl.Name] {
 				bl.work = bl.Input
 			}
@@ -782,12 +809,24 @@ func (e *treeEntry) blocks() []block {
 			full := contentText(bl.Content)
 			bl.Text = firstLines(full, 3, 240)
 			bl.workText = workLines(full)
-		case "image":
-			if bl.Source != nil && bl.Data == "" && bl.Source.Type == "base64" {
-				bl.MediaType, bl.Data = bl.Source.MediaType, bl.Source.Data
+			bl.places = mediaPlaces(full, false)
+			pics := bl.Images
+			if len(bl.Content) > 0 && bl.Content[0] == '[' {
+				var in []block
+				json.Unmarshal(bl.Content, &in)
+				pics = append(in, pics...)
+			}
+			for j := range pics {
+				if m, ok := e.readMedia(&pics[j]); ok {
+					bl.media = append(bl.media, m)
+				}
+			}
+		case "image", "video", "media_ref":
+			if m, ok := e.readMedia(bl); ok {
+				bl.media = []mediaBlock{m}
 			}
 		}
-		bl.Input, bl.Content, bl.Source = nil, nil, nil
+		bl.Input, bl.Content, bl.Source, bl.Images, bl.Data = nil, nil, nil, nil, ""
 	}
 	e.msg.Content = nil
 	return e.parts
@@ -802,6 +841,10 @@ const chatDeadBranch = 16
 type treeScan struct {
 	mu       sync.Mutex
 	host     host                // the machine the transcript is on
+	path     string              // the transcript; "" when its lines came from elsewhere
+	cwd      string              // the folder the agent works in, as the transcript says
+	blobs    map[string]blobAt   // tego's pictures, by hash (chatmedia.go)
+	aliases  map[string]string   // a hash whose picture another blob holds now
 	files    func(string) string // the id of a picture a message names (chatimage.go)
 	used     time.Time           // for dropping the least recently used
 	loaded   bool
@@ -815,12 +858,12 @@ type treeScan struct {
 }
 
 func newTreeScan(agent string) *treeScan {
-	return &treeScan{agent: agent, loaded: true, entries: map[string]*treeEntry{}}
+	return &treeScan{agent: agent, loaded: true, entries: map[string]*treeEntry{}, blobs: map[string]blobAt{}, aliases: map[string]string{}}
 }
 
 // load reads the transcript afresh from offset from (a line cut there is dropped).
 func (sc *treeScan) load(ctx context.Context, agent, path string, from int64) error {
-	lines, first, end, err := readLinesOn(ctx, sc.host, path, from)
+	lines, offs, first, end, err := readLinesAt(ctx, sc.host, path, from)
 	if err != nil {
 		sc.loaded = false
 		return err
@@ -829,23 +872,34 @@ func (sc *treeScan) load(ctx context.Context, agent, path string, from int64) er
 		images.prefetch(ctx, sc.host, lines)
 	}
 	fresh := newTreeScan(agent)
-	fresh.add(lines)
+	fresh.path = path
+	if first > 0 && agent == "tego" { // the folder is on the first line only
+		if b, _, err := sc.host.readFrom(ctx, path, 0, 4096); err == nil {
+			var head struct{ Cwd string }
+			b, _, _ = bytes.Cut(b, []byte{'\n'})
+			if json.Unmarshal(b, &head) == nil {
+				fresh.cwd = head.Cwd
+			}
+		}
+	}
+	fresh.addAt(lines, offs)
 	fresh.from, fresh.to = first, end
 	sc.loaded, sc.agent, sc.from, sc.to, sc.asked = true, agent, first, end, max(from, 0)
 	sc.entries, sc.order, sc.last, sc.work = fresh.entries, fresh.order, fresh.last, nil
+	sc.path, sc.cwd, sc.blobs, sc.aliases = path, fresh.cwd, fresh.blobs, fresh.aliases
 	return nil
 }
 
 // extend reads the lines written since.
 func (sc *treeScan) extend(ctx context.Context, path string) error {
-	lines, _, end, err := readLinesOn(ctx, sc.host, path, sc.to)
+	lines, offs, _, end, err := readLinesAt(ctx, sc.host, path, sc.to)
 	if err != nil {
 		return err
 	}
 	if sc.host.remote() {
 		images.prefetch(ctx, sc.host, lines)
 	}
-	sc.add(lines)
+	sc.addAt(lines, offs)
 	sc.to = max(sc.to, end)
 	return nil
 }
@@ -864,9 +918,34 @@ func parseTree(agent string, lines [][]byte) (items []ChatItem, cut bool) {
 }
 
 // add takes in lines, in the file's order.
-func (sc *treeScan) add(lines [][]byte) {
-	for _, l := range lines {
+func (sc *treeScan) add(lines [][]byte) { sc.addAt(lines, nil) }
+
+// addAt: add, with where each line starts in the file (nil: not known).
+func (sc *treeScan) addAt(lines [][]byte, offs []int64) {
+	for i, l := range lines {
+		var at lineRef
+		if offs != nil {
+			at = lineRef{path: sc.path, off: offs[i], n: int64(len(l))}
+		}
+		if sc.agent != "claude" { // most of tego's bytes: not worth parsing whole
+			if bytes.HasPrefix(l, blobLine) {
+				if sha := string(after(l, shaKey, 80)); sha != "" && offs != nil {
+					b := blobAt{lineRef: at}
+					b.sha = sha
+					b.mime, b.w, b.h = headOf(after(l, dataKey, 4+mediaHead*4/3))
+					sc.blobs[sha] = b
+				}
+				continue
+			}
+			if bytes.HasPrefix(l, aliasLine) {
+				if sha, to := string(after(l, shaKey, 80)), string(after(l, toKey, 80)); sha != "" && sha != to {
+					sc.aliases[sha] = to
+				}
+				continue
+			}
+		}
 		var e struct {
+			Cwd         string   `json:"cwd"`
 			Type        string   `json:"type"`
 			ID          string   `json:"id"`
 			Parent      *string  `json:"parent"`
@@ -881,7 +960,10 @@ func (sc *treeScan) add(lines [][]byte) {
 		if json.Unmarshal(l, &e) != nil {
 			continue
 		}
-		te := &treeEntry{}
+		if e.Cwd != "" {
+			sc.cwd = e.Cwd
+		}
+		te := &treeEntry{line: at}
 		if e.TS > 0 {
 			te.when = time.Unix(int64(e.TS), 0)
 		} else if e.Timestamp != "" {
@@ -969,6 +1051,7 @@ func (sc *treeScan) build() (items []ChatItem, cut bool) {
 	}
 
 	b := newChatBuilder()
+	b.host, b.cwd, b.blobs, b.aliases = sc.host, sc.cwd, sc.blobs, sc.aliases
 	if sc.files != nil {
 		b.files = sc.files
 	}
@@ -1045,34 +1128,53 @@ func parallelResults(order []*treeEntry, entries map[string]*treeEntry, on map[s
 type chatBuilder struct {
 	files func(string) string // the id of a picture a message names by its path; "" when it isn't one
 	items []ChatItem
-	byID  map[string][2]int // tool calls waiting for their result: item, tool
-	cur   string            // the entry being read: the id of the items it starts
-	seq   map[string]int    // items started per entry
+	byID  map[string]toolCall // tool calls waiting for their result
+	cur   string              // the entry being read: the id of the items it starts
+	seq   map[string]int      // items started per entry
 	work  *workTracker
+
+	// For pictures and videos (chatmedia.go).
+	host    host
+	cwd     string            // the folder the agent works in
+	blobs   map[string]blobAt // tego's pictures, by hash
+	aliases map[string]string
+	places  []string          // paths of pictures and videos said so far
+	dirs    []string          // the folders they were in, the latest last
+	found   map[string]string // the ids of paths looked up
+}
+
+// toolCall: a call without its result yet: where it went, and what it reads.
+type toolCall struct {
+	item, tool int
+	name, file string
 }
 
 func newChatBuilder() *chatBuilder {
-	return &chatBuilder{files: images.addFile, byID: map[string][2]int{}, seq: map[string]int{}, work: newWorkTracker()}
+	return &chatBuilder{files: images.addFile, byID: map[string]toolCall{}, found: map[string]string{}, seq: map[string]int{}, work: newWorkTracker()}
 }
 
 // call adds a tool call and remembers where it went, for its result.
-func (b *chatBuilder) call(id string, t ChatTool) {
+func (b *chatBuilder) call(id string, t ChatTool, file string) {
 	b.add(ChatItem{Kind: "tools", Tools: []ChatTool{t}})
 	i := len(b.items) - 1
 	if id != "" {
-		b.byID[id] = [2]int{i, len(b.items[i].Tools) - 1}
+		b.byID[id] = toolCall{i, len(b.items[i].Tools) - 1, t.Name, file}
 	}
 }
 
 // result fills in a call's result (its first lines); nothing when the call isn't known.
-func (b *chatBuilder) result(id, text string, isErr bool) {
+func (b *chatBuilder) result(id, text string, isErr bool, pics []mediaBlock) {
 	at, ok := b.byID[id]
 	if !ok {
 		return
 	}
-	t := &b.items[at[0]].Tools[at[1]]
+	it := &b.items[at.item]
+	t := &it.Tools[at.tool]
 	t.Result = text
 	t.Error = isErr
+	if pics != nil || at.file != "" {
+		it.show(b.shown(at, pics, isErr)...)
+	}
 	delete(b.byID, id)
 }
 
@@ -1082,7 +1184,8 @@ func (b *chatBuilder) add(it ChatItem) {
 		if it.Kind == "tools" {
 			b.items[n-1].Tools = append(b.items[n-1].Tools, it.Tools...)
 		} else {
-			b.items[n-1].Text += "\n\n" + it.Text
+			b.items[n-1].Text = strings.TrimSpace(b.items[n-1].Text + "\n\n" + it.Text)
+			b.items[n-1].show(it.Media...)
 		}
 		return
 	}
@@ -1098,36 +1201,66 @@ func (b *chatBuilder) add(it ChatItem) {
 }
 
 func (b *chatBuilder) message(role string, blocks []block) {
-	var userText, userImages []string
+	var userText, userImages, videos []string
+	whole := map[string]bool{} // your videos that are files: shown instead of the frames they were read as
+	if role == "user" {
+		for i := range blocks {
+			if bl := &blocks[i]; bl.Type == "text" {
+				for _, m := range videoMarkRe.FindAllStringSubmatch(bl.Text, -1) {
+					if id := b.files(m[2]); id != "" {
+						whole[m[1]] = true
+						videos = append(videos, id)
+					}
+				}
+			}
+		}
+	}
+	frames := false // the blocks that follow are such frames
 	for _, bl := range blocks {
 		switch bl.Type {
 		case "text":
 			t := strings.TrimSpace(bl.Text)
 			if role == "user" {
 				b.work.text(t) // background reports
+				frames = false
+				if m := videoHeadRe.FindStringSubmatch(t); m != nil {
+					frames = whole[m[1]]
+					continue
+				}
 			}
-			if t == "" || hiddenText(t) || (role == "user" && handback(t)) {
+			if t == "" || hiddenText(t) || (role == "user" && (handback(t) || fileHeadRe.MatchString(t))) {
 				continue
 			}
 			if role == "user" {
+				t = videoMarkRe.ReplaceAllStringFunc(t, func(m string) string {
+					if whole[videoMarkRe.FindStringSubmatch(m)[1]] {
+						return ""
+					}
+					return m
+				})
+				if len(whole) > 0 {
+					t = strings.TrimSpace(spacesRe.ReplaceAllString(t, " "))
+				}
 				userText = append(userText, t)
 			} else {
-				b.add(ChatItem{Kind: "assistant", Text: t})
+				b.add(b.answer(t))
 			}
-		case "image":
-			if role != "user" {
+		case "image", "video", "media_ref":
+			if role != "user" || frames || len(bl.media) == 0 {
 				continue
 			}
-			if id := images.addBlock(bl.MediaType, bl.Data); id != "" {
+			if id := b.mediaID(bl.media[0]); id != "" {
 				userImages = append(userImages, id)
 			} else {
 				userText = append(userText, "[image]")
 			}
 		case "tool_use":
-			b.call(bl.ID, ChatTool{Name: bl.Name, Detail: bl.Text})
+			b.saw(bl.places)
+			b.call(bl.ID, ChatTool{Name: bl.Name, Detail: bl.Text}, bl.file)
 			b.work.call(bl.ID, bl.Name, bl.work)
 		case "tool_result":
-			b.result(bl.ToolUseID, bl.Text, bl.IsError)
+			b.saw(bl.places)
+			b.result(bl.ToolUseID, bl.Text, bl.IsError, bl.media)
 			wt := bl.workText
 			if wt == "" {
 				wt = bl.Text
@@ -1135,12 +1268,21 @@ func (b *chatBuilder) message(role string, blocks []block) {
 			b.work.result(bl.ToolUseID, wt, bl.IsError)
 		}
 	}
-	if len(userText) == 0 && len(userImages) == 0 {
+	if len(userText) == 0 && len(userImages) == 0 && len(videos) == 0 {
 		return
 	}
 	text, pics := userImagesWith(strings.Join(userText, "\n\n"), userImages, b.files)
-	if text != "" || len(pics) > 0 {
-		b.add(ChatItem{Kind: "user", Text: text, Images: pics})
+	it := ChatItem{Kind: "user", Text: strings.TrimSpace(text)}
+	for _, id := range append(pics, videos...) {
+		if m, ok := images.media(id, ""); ok {
+			it.show(m)
+		}
+	}
+	for _, m := range it.Media {
+		it.Images = append(it.Images, m.ID)
+	}
+	if it.Text != "" || len(it.Media) > 0 {
+		b.add(it)
 	}
 }
 
@@ -1250,7 +1392,7 @@ func codexBuilder(lines [][]byte, files func(string) string) *chatBuilder {
 			continue
 		}
 		raw := l
-		if e.Type == "response_item" {
+		if e.Type == "response_item" || e.Type == "session_meta" || e.Type == "turn_context" {
 			raw = e.Payload
 		}
 		var it struct {
@@ -1263,9 +1405,13 @@ func codexBuilder(lines [][]byte, files func(string) string) *chatBuilder {
 			Arguments string `json:"arguments"`
 			CallID    string `json:"call_id"`
 			Output    any    `json:"output"`
+			Cwd       string `json:"cwd"` // session_meta, turn_context
 		}
 		if json.Unmarshal(raw, &it) != nil {
 			continue
+		}
+		if it.Cwd != "" {
+			b.cwd = it.Cwd
 		}
 		switch it.Type {
 		case "message":
@@ -1282,9 +1428,14 @@ func codexBuilder(lines [][]byte, files func(string) string) *chatBuilder {
 			if it.Role == "user" {
 				kind = "user"
 			}
-			b.add(ChatItem{Kind: kind, Text: strings.Join(parts, "\n\n")})
+			if text := strings.Join(parts, "\n\n"); kind == "assistant" {
+				b.add(b.answer(text))
+			} else {
+				b.add(ChatItem{Kind: kind, Text: text})
+			}
 		case "function_call", "custom_tool_call", "local_shell_call":
-			b.call(it.CallID, ChatTool{Name: it.Name, Detail: toolDetail(json.RawMessage(it.Arguments))})
+			b.call(it.CallID, ChatTool{Name: it.Name, Detail: toolDetail(json.RawMessage(it.Arguments))}, mediaArg(json.RawMessage(it.Arguments)))
+			b.saw(mediaPlaces(it.Arguments, true))
 			b.work.call(it.CallID, it.Name, json.RawMessage(it.Arguments))
 		case "function_call_output", "custom_tool_call_output":
 			if _, ok := b.byID[it.CallID]; ok {
@@ -1300,7 +1451,8 @@ func codexBuilder(lines [][]byte, files func(string) string) *chatBuilder {
 					bs, _ := json.Marshal(o)
 					out = string(bs)
 				}
-				b.result(it.CallID, firstLines(out, 3, 240), false)
+				b.saw(mediaPlaces(out, false))
+				b.result(it.CallID, firstLines(out, 3, 240), false, nil)
 			}
 		}
 	}

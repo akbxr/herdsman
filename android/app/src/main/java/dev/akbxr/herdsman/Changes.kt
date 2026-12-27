@@ -274,7 +274,7 @@ internal fun FileCard(f: ChangedFile, onDiscard: ((ChangedFile) -> Unit)?, start
         }
         if (open) {
             // As wide as the longest line, and at least the card: the stripes reach the edge.
-            BoxWithConstraints(Modifier.fillMaxWidth().background(TermBg)) {
+            BoxWithConstraints(Modifier.fillMaxWidth().background(Ink.well)) {
                 val card = maxWidth
                 Box(Modifier.horizontalScroll(rememberScrollState())) {
                     Column(Modifier.widthIn(min = card).padding(vertical = 6.dp)) {

@@ -1,6 +1,5 @@
 package dev.akbxr.herdsman
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,7 +31,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,25 +41,29 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 /**
  * One thing in an agent's conversation, as the Mac reads it from the
- * transcript. [id]: stable while more is loaded above it; [images]: the
- * pictures of a message you wrote (ChatImages.kt).
+ * transcript. [id]: stable while more is loaded above it; [media]: its
+ * pictures and videos (ChatImages.kt).
  */
 data class ChatItem(
     val kind: String,
     val text: String = "",
     val tools: List<ChatTool> = emptyList(),
-    val images: List<String> = emptyList(),
+    val media: List<ChatMedia> = emptyList(),
     val id: String = "",
 )
 
@@ -124,8 +126,7 @@ data class ChatLog(
                             t.getJSONObject(j).let { x -> ChatTool(x.optString("name"), x.optString("detail"), x.optString("result"), x.optBoolean("error")) }
                         }
                     } ?: emptyList()
-                    val images = it.optJSONArray("images")?.let { a -> (0 until a.length()).map { j -> a.getString(j) } } ?: emptyList()
-                    ChatItem(it.optString("kind"), it.optString("text"), tools, images, it.optString("id"))
+                    ChatItem(it.optString("kind"), it.optString("text"), tools, ChatMedia.listFrom(it), it.optString("id"))
                 }
             } ?: emptyList()
             return ChatLog(
@@ -214,13 +215,16 @@ fun ChatView(
         return
     }
     val keys = remember(items) { chatKeys(items) }
+    var viewing by remember { mutableStateOf<ChatMedia?>(null) }
+    viewing?.let { m -> MediaViewer(remember(items) { items.flatMap { it.media }.distinctBy { it.id } }, m) { viewing = null } }
+    val open = { m: ChatMedia -> viewing = m }
     Box(modifier) {
         LazyColumn(
             state = list,
             // Loading older messages: room above the first item for the row that says so
             // (padding, not an item: the list keeps its place by the first item's key).
-            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = if (loadingOlder && hasOlder) 110.dp else 12.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = if (loadingOlder && hasOlder) 110.dp else 14.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
             if (showStart) item(key = "start") { NoteLine("The start of the conversation") }
@@ -229,9 +233,15 @@ fun ChatView(
                 // Selection per message: one container around the whole list
                 // made every scroll frame track all the text in it.
                 when (it.kind) {
-                    "user" -> SelectionContainer { UserBubble(it.text, images = it.images, marks = marks) }
-                    "assistant" -> SelectionContainer { Markdown(it.text, marks = marks) }
-                    "tools" -> ToolRun(it.tools, running = running && i == items.lastIndex, marks = marks)
+                    "user" -> SelectionContainer { UserBubble(it.text, media = it.media, marks = marks, onOpen = open) }
+                    "assistant" -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (it.text.isNotEmpty()) SelectionContainer { Markdown(it.text, marks = marks) }
+                        if (it.media.isNotEmpty()) MediaShown(it.media, open)
+                    }
+                    "tools" -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ToolRun(it.tools, running = running && i == items.lastIndex, marks = marks)
+                        if (it.media.isNotEmpty()) MediaStrip(it.media, open)
+                    }
                     else -> NoteLine(it.text)
                 }
             }
@@ -240,6 +250,20 @@ fun ChatView(
         }
         // Over the list, not in it: the list keeps its place when the older items come in.
         if (loadingOlder && hasOlder) OlderLoading(Modifier.align(Alignment.TopCenter))
+        if (!atBottom && !searching) {
+            val scope = rememberCoroutineScope()
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 14.dp, bottom = 12.dp)
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(Ink.pen)
+                    .border(1.dp, Ink.rule, CircleShape)
+                    .clickable(role = Role.Button) { scope.launch { list.scrollToItem(tail - 1) } },
+                contentAlignment = Alignment.Center,
+            ) { Icon(Glyph.ToEnd, contentDescription = "To the newest message", tint = Ink.text, modifier = Modifier.size(19.dp)) }
+        }
     }
 }
 
@@ -265,26 +289,21 @@ fun OlderLoading(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun UserBubble(text: String, images: List<String> = emptyList(), sending: Boolean = false, marks: Marks? = null) {
-    var open by remember { mutableStateOf<String?>(null) }
-    open?.let { PictureViewer(it) { open = null } }
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
-        Column(
-            Modifier
-                .widthIn(max = 310.dp)
-                .clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
-                .background(Ink.pen)
-                .border(1.dp, Ink.rule, RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
-                .padding(horizontal = if (images.isNotEmpty() && text.isEmpty()) 6.dp else 14.dp, vertical = if (images.isNotEmpty() && text.isEmpty()) 6.dp else 10.dp),
-        ) {
-            if (images.isNotEmpty()) ChatPictures(images, onOpen = { open = it }, modifier = Modifier.padding(bottom = if (text.isEmpty()) 0.dp else 8.dp))
-            if (text.isNotEmpty()) {
-                val (shown, _) = marked(AnnotatedString(text), marks, 0)
-                Text(shown, style = Type.body, color = if (sending) Ink.text.copy(alpha = 0.7f) else Ink.text,
-                    modifier = revealIf(marks != null && marks.current >= 0, marks?.current ?: 0))
-            }
+private fun UserBubble(text: String, media: List<ChatMedia> = emptyList(), sending: Boolean = false, marks: Marks? = null, onOpen: (ChatMedia) -> Unit = {}) {
+    Column(Modifier.fillMaxWidth().padding(start = 40.dp), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (media.isNotEmpty()) ChatPictures(media, onOpen)
+        if (text.isNotEmpty()) {
+            val (shown, _) = marked(AnnotatedString(text), marks, 0)
+            Text(
+                shown, style = Type.body, color = if (sending) Ink.text.copy(alpha = 0.7f) else Ink.text,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp))
+                    .background(Ink.pen)
+                    .padding(horizontal = 16.dp, vertical = 11.dp)
+                    .then(revealIf(marks != null && marks.current >= 0, marks?.current ?: 0)),
+            )
         }
-        if (sending) Text("Sent", style = Type.small.copy(fontSize = 11.sp), color = Ink.dust, modifier = Modifier.padding(top = 3.dp, end = 4.dp))
+        if (sending) Text("Sent", style = Type.small.copy(fontSize = 11.sp), color = Ink.dust, modifier = Modifier.padding(end = 6.dp))
     }
 }
 
@@ -294,69 +313,6 @@ private fun NoteLine(text: String) {
         Box(Modifier.weight(1f).height(1.dp).background(Ink.rule))
         Text(text, style = Type.small, color = Ink.dust, modifier = Modifier.padding(horizontal = 10.dp).widthIn(max = 260.dp))
         Box(Modifier.weight(1f).height(1.dp).background(Ink.rule))
-    }
-}
-
-/** A run of tool calls, folded to one line: tap to see each. */
-@Composable
-private fun ToolRun(tools: List<ChatTool>, running: Boolean = false, marks: Marks? = null) {
-    var unfolded by rememberSaveable(tools.size, tools.firstOrNull()?.detail) { mutableStateOf(false) }
-    val open = unfolded || marks != null  // a match of the search in it: shown
-    var occ = 0  // the matches before this piece, among the item's
-    val failed = tools.count { it.error }
-    val names = tools.map { it.name }.distinct()
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .border(1.dp, Ink.rule, RoundedCornerShape(10.dp))
-            .clickable(role = Role.Button, onClickLabel = if (open) "Fold the tool calls" else "Show the tool calls") { unfolded = !unfolded }
-            .animateContentSize()
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(if (open) "▾" else "▸", style = Type.label, color = Ink.dust)
-            Spacer(Modifier.width(8.dp))
-            val mono = Type.small.copy(fontFamily = JetBrains, fontSize = 12.sp)
-            if (running) {
-                // What runs now, in the light that says it's still going.
-                val now = tools.last()
-                ShimmerText("${now.name}  ${now.detail}".trim(), mono, base = Ink.blue, light = Ink.text, modifier = Modifier.weight(1f))
-            } else {
-                val head = if (tools.size == 1) "${tools[0].name}  ${tools[0].detail}" else "${tools.size} tool calls · ${names.take(4).joinToString(", ")}${if (names.size > 4) "…" else ""}"
-                Text(head, style = mono, color = Ink.dust, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-            }
-            if (running && tools.size > 1) {
-                Spacer(Modifier.width(8.dp))
-                Text("${tools.size}", style = Type.label, color = Ink.dust)
-            }
-            if (failed > 0) {
-                Spacer(Modifier.width(8.dp))
-                Text(if (failed == 1) "1 failed" else "$failed failed", style = Type.label, color = Ink.red)
-            }
-        }
-        if (open) {
-            tools.forEach { t ->
-                val (detail, nd) = marked(AnnotatedString(t.detail), marks, occ)
-                val (result, nr) = marked(AnnotatedString(t.result), marks, occ + nd)
-                val here = marks != null && marks.current in occ until occ + nd + nr
-                occ += nd + nr
-                Column(Modifier.padding(top = 10.dp).then(revealIf(here, marks?.current ?: 0))) {
-                    Text(
-                        buildAnnotatedString {
-                            withStyle(SpanStyle(color = if (t.error) Ink.red else Ink.text, fontWeight = FontWeight.Bold)) { append(t.name) }
-                            if (t.detail.isNotEmpty()) { append("  "); append(detail) }
-                        },
-                        style = Type.small.copy(fontFamily = JetBrains, fontSize = 12.sp), color = Ink.dust,
-                    )
-                    if (t.result.isNotEmpty()) {
-                        Text(result, style = Type.small.copy(fontFamily = JetBrains, fontSize = 11.sp, lineHeight = 15.sp),
-                            color = if (t.error) Ink.red.copy(alpha = 0.85f) else Ink.dust.copy(alpha = 0.8f),
-                            modifier = Modifier.padding(start = 12.dp, top = 2.dp))
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -379,10 +335,10 @@ private fun StatusFoot(
         "blocked" -> Column(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Ink.yellow.copy(alpha = 0.10f))
-                .border(1.dp, Ink.yellow.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
-                .padding(14.dp),
+                .clip(RoundedCornerShape(18.dp))
+                .background(Ink.yellow.copy(alpha = 0.09f))
+                .border(1.dp, Ink.yellow.copy(alpha = 0.4f), RoundedCornerShape(18.dp))
+                .padding(16.dp),
         ) {
             Text("$agentName needs you", style = Type.label, color = Ink.yellow)
             val question = status.msg.ifBlank { prompt?.question.orEmpty() }
@@ -413,9 +369,9 @@ private fun OptionButton(text: String, highlighted: Boolean, onClick: () -> Unit
     Box(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(if (highlighted) Ink.yellow.copy(alpha = 0.18f) else Ink.pen)
-            .border(1.dp, if (highlighted) Ink.yellow.copy(alpha = 0.6f) else Ink.rule, RoundedCornerShape(10.dp))
+            .border(1.dp, if (highlighted) Ink.yellow.copy(alpha = 0.6f) else Ink.rule, RoundedCornerShape(12.dp))
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 11.dp),
     ) { Text(text, style = Type.label, color = Ink.text) }
@@ -428,7 +384,7 @@ private fun OptionButton(text: String, highlighted: Boolean, onClick: () -> Unit
  */
 @Composable
 fun Markdown(text: String, modifier: Modifier = Modifier, marks: Marks? = null) {
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         var occ = 0  // the matches of the search before this block, among the answer's
         // Parsed once per text: a poll that brings the same answer back costs nothing.
         val blocks = remember(text) { mdBlocks(text).map { it to shownText(it) } }
@@ -440,14 +396,14 @@ fun Markdown(text: String, modifier: Modifier = Modifier, marks: Marks? = null) 
                 is MdBlock.Code -> Box(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(TermBg)
-                        .border(1.dp, Ink.rule, RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Ink.well)
+                        .border(1.dp, Ink.rule.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
                         .then(reveal),
                 ) { Text(shown, style = Type.small.copy(fontFamily = JetBrains, fontSize = 12.sp, lineHeight = 17.sp), color = Ink.text, softWrap = false) }
-                is MdBlock.Heading -> Text(shown, style = Type.title.copy(fontSize = if (b.level <= 2) 17.sp else 15.sp), color = Ink.text, modifier = reveal)
+                is MdBlock.Heading -> Text(shown, style = Type.title.copy(fontWeight = FontWeight.SemiBold, fontSize = if (b.level <= 2) 18.sp else 16.sp), color = Ink.text, modifier = reveal)
                 is MdBlock.Quote -> Row(reveal) {
                     Box(Modifier.width(3.dp).height(20.dp).background(Ink.rule))
                     Spacer(Modifier.width(10.dp))

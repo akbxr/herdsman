@@ -75,9 +75,12 @@ class ScreensSnapshotTest {
                 Box(Modifier.weight(1f)) {
                     HerdScreen("AKBARs-MacBook-Air.local", herd, problem = null, onOpen = {}, onPairAgain = {}, notifyOn = true)
                 }
-                BottomBar(listOf("Herd" to true, "Screen" to false), badge = "1", onSelect = {})
             }
         }
+    }
+
+    @Test fun herdByPlace() = paparazzi.snapshot {
+        Frame { HerdScreen("AKBARs-MacBook-Air.local", herdBoth, problem = null, onOpen = {}, onPairAgain = {}, notifyOn = true, byPlace = true) }
     }
 
     @Test fun herdOffline() = paparazzi.snapshot {
@@ -148,7 +151,6 @@ class ScreensSnapshotTest {
     ) {
         AgentContent(
             mode = mode, chatAvailable = true, suggestions = suggestions, modelChip = modelChip,
-            snippets = Snippets.DEFAULT,
             chatSlot = {
                 Column(Modifier.fillMaxSize()) {
                     ChatView(items, status, "tego", modifier = Modifier.weight(1f), prompt = prompt, pending = pending, onAnswer = {}, onOpenTerminal = {})
@@ -156,7 +158,7 @@ class ScreensSnapshotTest {
                 }
             },
             changesSlot = changesSlot ?: { ChangesView(changes, changes?.files.orEmpty()) },
-            terminal = "t12", agent = herd.agents[0], status = TermStatus(), ctrl = false, problem = null,
+            terminal = "t12", agent = herd.agents[0].copy(state = State.of(status?.state)), status = TermStatus(), ctrl = false, problem = null,
             message = message, onMessage = {}, attachments = emptyList(), sending = false, refused = false,
             onBack = {}, onMore = {}, onAttach = {}, onRemove = {}, onSend = {}, onKey = {},
         ) {}
@@ -296,7 +298,7 @@ class ScreensSnapshotTest {
     @Test fun chatLoading() = paparazzi.snapshot {
         Frame {
             AgentContent(
-                mode = "chat", chatAvailable = true, snippets = Snippets.DEFAULT,
+                mode = "chat", chatAvailable = true,
                 chatSlot = { ChatView(emptyList(), null, "tego", loading = true, onAnswer = {}, onOpenTerminal = {}) },
                 terminal = "t12", agent = herd.agents[0], status = TermStatus(), ctrl = false, problem = null,
                 message = "", onMessage = {}, attachments = emptyList(), sending = false, refused = false,
@@ -353,6 +355,7 @@ class ScreensSnapshotTest {
             "shot" to fakeShot(640, 400, 0xFF7AA2F7.toInt()),
             "phone1" to fakeShot(288, 640, 0xFFE0AF68.toInt()),
             "phone2" to fakeShot(288, 640, 0xFF9ECE6A.toInt()),
+            "wide" to fakeShot(1280, 720, 0xFFBB9AF7.toInt()),
         )
         override fun cached(id: String, px: Int) = shots[id]
         override suspend fun load(id: String, px: Int): Bitmap? = shots[id] ?: awaitCancellation()  // others: still loading
@@ -361,7 +364,7 @@ class ScreensSnapshotTest {
     @Composable
     private fun ChatWith(content: @Composable () -> Unit) {
         AgentContent(
-            mode = "chat", chatAvailable = true, snippets = Snippets.DEFAULT, onSearch = {},
+            mode = "chat", chatAvailable = true, onSearch = {},
             chatSlot = { CompositionLocalProvider(LocalChatImages provides fakeImages) { content() } },
             terminal = "t12", agent = herd.agents[0], status = TermStatus(), ctrl = false, problem = null,
             message = "", onMessage = {}, attachments = emptyList(), sending = false, refused = false,
@@ -374,14 +377,48 @@ class ScreensSnapshotTest {
             ChatWith {
                 ChatView(
                     listOf(
-                        ChatItem("user", "the login form loses the email after a failed attempt", images = listOf("shot"), id = "u1"),
+                        ChatItem("user", "the login form loses the email after a failed attempt", media = listOf(ChatMedia("shot")), id = "u1"),
                         ChatItem("assistant", "I see it: the email field is empty after the error banner.", id = "a1"),
-                        ChatItem("user", "and this is how it looks on the phone", images = listOf("phone1", "phone2"), id = "u2"),
+                        ChatItem("user", "and this is how it looks on the phone", media = listOf(ChatMedia("phone1"), ChatMedia("phone2")), id = "u2"),
                         ChatItem("assistant", "Both screens reset the form. Fixing `resetForm()`.", id = "a2"),
-                        ChatItem("user", images = listOf("loading"), id = "u3"),
+                        ChatItem("user", media = listOf(ChatMedia("loading")), id = "u3"),
                     ),
                     null, "tego", onAnswer = {}, onOpenTerminal = {},
                 )
+            }
+        }
+    }
+
+    // What the agent shows: pictures its tools looked at, and the files its answers name.
+    private val shown = listOf(
+        ChatItem("user", "render the finisher again, and show me", id = "u1"),
+        ChatItem("tools", tools = listOf(
+            ChatTool("bash", "blender -b duel.blend -a", "", false), ChatTool("bash", "ffmpeg -i out/%04d.png duel.mp4", "", false),
+            ChatTool("_read", "out/sheet.png", "", false), ChatTool("_read", "out/end.png", "", false),
+        ), media = listOf(ChatMedia("wide", name = "sheet.png", w = 1280, h = 720), ChatMedia("phone1", name = "end.png", w = 288, h = 640), ChatMedia("shot", w = 640, h = 400), ChatMedia("loading", w = 640, h = 400)), id = "t1"),
+        ChatItem("assistant", "The finisher holds its last pose now. The render is `duel.mp4`.", media = listOf(ChatMedia("wide", true, "duel.mp4", 1280, 720, 12_400)), id = "a1"),
+        ChatItem("user", "and the two poses side by side?", id = "u2"),
+        ChatItem("assistant", "Before and after:", media = listOf(ChatMedia("phone1", name = "before.png", w = 288, h = 640), ChatMedia("phone2", name = "after.png", w = 288, h = 640), ChatMedia("shot", true, "turntable.mov", 640, 400, 4000)), id = "a2"),
+    )
+
+    @Test fun chatShown() = paparazzi.snapshot {
+        Frame { ChatWith { ChatView(shown, null, "tego", onAnswer = {}, onOpenTerminal = {}) } }
+    }
+
+    @Test fun viewerPicture() = paparazzi.snapshot {
+        Frame { CompositionLocalProvider(LocalChatImages provides fakeImages) { MediaPages(shown.flatMap { it.media }.filter { it.id != "loading" }.distinctBy { it.id }, 1) {} } }
+    }
+
+    @Test fun viewerVideo() = paparazzi.snapshot {
+        Frame { CompositionLocalProvider(LocalChatImages provides fakeImages) { MediaPages(listOf(shown[2].media[0]), 0) {} } }
+    }
+
+    @Test fun chatToolsOpen() = paparazzi.snapshot {
+        Frame {
+            Column(Modifier.padding(16.dp), verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(16.dp)) {
+                ToolRun(chatItems[2].tools, startOpen = true)
+                ToolRun(shown[1].tools)
+                ToolRun(listOf(ChatTool("mcp__blender__get_scene", "duel", "", false)))
             }
         }
     }
@@ -713,7 +750,6 @@ class ScreensSnapshotTest {
                     Box(Modifier.weight(1f)) {
                         HerdScreen("AKBARs-MacBook-Air.local", herdMachines, problem = null, onOpen = {}, onPairAgain = {}, notifyOn = true)
                     }
-                    BottomBar(listOf("Herd" to true, "Screen" to false), badge = "1", onSelect = {})
                 }
             }
         }
@@ -794,7 +830,6 @@ class ScreensSnapshotTest {
                 Box(Modifier.weight(1f)) {
                     HerdScreen("AKBARs-MacBook-Air.local", herdBoth, problem = null, onOpen = {}, onPairAgain = {}, notifyOn = true)
                 }
-                BottomBar(listOf("Herd" to true, "Screen" to false), badge = "2", onSelect = {})
             }
         }
     }
@@ -882,7 +917,6 @@ class ScreensSnapshotTest {
         Frame {
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) { NoWindow() }
-                BottomBar(listOf("Herd" to false, "Screen" to true), badge = null, onSelect = {})
             }
         }
     }
@@ -890,7 +924,7 @@ class ScreensSnapshotTest {
     @Test fun chatRemote() = paparazzi.snapshot {
         Frame {
             AgentContent(
-                mode = "chat", chatAvailable = true, snippets = Snippets.DEFAULT,
+                mode = "chat", chatAvailable = true,
                 chatSlot = { ChatView(chatItems.take(4), null, "deploy", onAnswer = {}, onOpenTerminal = {}) },
                 terminal = "vps/t3", agent = herdMachines.agents[2], status = TermStatus(), ctrl = false, problem = null,
                 message = "", onMessage = {}, attachments = emptyList(), sending = false, refused = false,

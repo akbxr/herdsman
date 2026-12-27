@@ -93,13 +93,13 @@ on, signed in to the same account.
 
 ## What it does
 
-**Herd.** Every terminal as an ear tag, colored by state: yellow needs you,
-blue working, green done, grey idle. What needs you comes first, and each
-group lists its agents first and its plain shells after them. Each agent
-shows its session's title, like "tego · Fix the nav bar". The magnifier
+**Herd.** Every terminal by state: needs you, ready to review, working, idle,
+then plain shells. Tap a heading to fold it. Each row shows its session's
+title and an ear tag with its program's initial, yellow when it needs you.
+The filter icon groups by machine and window instead. The magnifier
 searches agent, title, tab, space, folder, address, machine and state, and
-every word has to match ("claude pki"). Press and hold a terminal to pin it
-or its whole tab to the top, or to split, zoom, rename or close it.
+every word has to match ("claude pki"). ⋮ on a row, or press and hold, pins it
+or its whole tab to the top, or splits, zooms, renames or closes it.
 
 **Chat.** The agent's conversation, read from its own transcript, with
 Markdown answers and tool runs folded into one line. Below it is what the
@@ -114,11 +114,19 @@ and every subagent, with what it was asked and its report. This reads tego's
 todo, task and background tasks, Claude Code's todos and Agent tool, and
 Codex's plan.
 
+Pictures and videos show in the chat: the ones you send, the ones the
+agent's tools look at (a screenshot it reads), and the files its answers name
+(`out/final.mp4`, or just `final.mp4` when the conversation had it before).
+Tap one for the whole screen, swipe to the others, pinch to zoom. Videos play
+from the Mac while they load. Their stills need `ffmpeg` on the Mac; without it
+Quick Look makes them. On another machine, only files named by their full path
+and up to 6 MB show.
+
 The message box completes `/` commands and skills, and `@` files. Esc stops
 the agent, and quick replies (continue, yes, /compact) are one tap.
 
-**Model and thinking.** For tego and Claude Code, the first chip under the
-message box shows the model and thinking level. Change them there while the
+**Model and thinking.** For tego and Claude Code, the message box shows
+the model and thinking level. Change them there while the
 agent is idle. The app types the agent's own `/model` and `/thinking` (or
 `/effort`) commands.
 
@@ -137,7 +145,7 @@ Tab, Ctrl, arrows and Paste. Once you type on the phone, the program
 reflows to the phone's size. Typing on the Mac takes it back.
 
 **Screen.** A picture of the Herdr window every 3 s, with the Mac's tabs and
-Next layout.
+Next layout. It opens from the bar at the bottom of the herd.
 
 **Notifications.** Turn them on at the bottom of the herd. You get one when
 an agent needs you, finishes or fails, with buttons to answer. There is no

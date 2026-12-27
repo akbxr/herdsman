@@ -41,6 +41,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import org.json.JSONObject
 
 /** A model an agent can run: [id] is what its flag and /model take. */
@@ -118,22 +119,18 @@ fun ModelChip(current: CurrentModel, dim: Boolean, switching: Boolean, onClick: 
     Row(
         Modifier
             .heightIn(min = 42.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Ink.pen)
-            .border(1.dp, Ink.rule, RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(21.dp))
             .clickable(role = Role.Button, onClickLabel = "Change the model or thinking level", onClick = onClick)
-            .padding(start = 11.dp, end = 7.dp, top = 9.dp, bottom = 9.dp)
+            .padding(start = 10.dp, end = 8.dp)
             .alpha(if (dim) 0.55f else 1f),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("◆", style = Type.small, color = if (switching) Ink.blue else Ink.dust)
-        Spacer(Modifier.width(6.dp))
         Text(
             current.summary().ifEmpty { if (switching) "Switching…" else "Model" },
-            style = Type.label, color = Ink.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 200.dp),
+            style = Type.small.copy(fontSize = 14.sp), color = if (switching) Ink.blue else Ink.dust, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
         )
-        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = Ink.dust, modifier = Modifier.size(18.dp))
+        Icon(Glyph.Down, contentDescription = null, tint = Ink.dust, modifier = Modifier.padding(start = 4.dp).size(16.dp))
     }
 }
 

@@ -1,7 +1,5 @@
 package dev.akbxr.herdsman
 import androidx.activity.compose.BackHandler
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.foundation.border
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -9,12 +7,16 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
-import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.Icons
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -207,7 +209,46 @@ private object SixDigits : VisualTransformation {
     }
 }
 
-private val order = listOf(State.NeedsYou, State.Working, State.Done, State.Idle)
+/** A part of the herd by state: what its heading says, and which terminals it holds. */
+internal enum class Shelf(val label: String, val icon: ImageVector, val color: Color) {
+    NeedsYou("Needs you", Glyph.NeedsYou, Ink.yellow),
+    Review("Ready to review", Glyph.Done, Ink.mint),
+    Working("Working", Glyph.Working, Ink.blue),
+    Idle("Idle", Glyph.Idle, Ink.dust),
+    Shells("Shells", Glyph.Shell, Ink.dust);
+
+    companion object {
+        fun of(a: Agent) = when (a.state) {
+            State.NeedsYou -> NeedsYou
+            State.Done -> Review
+            State.Working -> Working
+            State.Idle -> if (a.isShell) Shells else Idle
+        }
+    }
+}
+
+/** The herd on its shelves, the empty ones left out. */
+internal fun shelves(agents: List<Agent>): List<Pair<Shelf, List<Agent>>> =
+    Shelf.entries.map { s -> s to agents.filter { Shelf.of(it) == s } }.filter { it.second.isNotEmpty() }
+
+/** "2 need you · 1 working": the herd in a line, what needs you in yellow. */
+private fun summary(herd: Herd?): AnnotatedString = buildAnnotatedString {
+    val agents = herd?.agents.orEmpty()
+    val needs = agents.count { it.state == State.NeedsYou }
+    val done = agents.count { it.state == State.Done }
+    val working = agents.count { it.state == State.Working }
+    val rest = listOfNotNull(if (done > 0) "$done to review" else null, if (working > 0) "$working working" else null)
+    when {
+        herd == null -> append("Looking for the herd…")
+        agents.isEmpty() -> append("No terminals open")
+        needs == 0 && rest.isEmpty() -> append("All quiet")
+        else -> {
+            if (needs > 0) withStyle(SpanStyle(color = Ink.yellow)) { append(if (needs == 1) "1 needs you" else "$needs need you") }
+            if (needs > 0 && rest.isNotEmpty()) append(" · ")
+            append(rest.joinToString(" · "))
+        }
+    }
+}
 
 @Composable
 fun HerdScreen(
@@ -219,178 +260,252 @@ fun HerdScreen(
     problemAction: Pair<String, () -> Unit>? = null,  // e.g. Open Tailscale
     onNew: () -> Unit = {},  // New: a task (an agent on something) or a tab
     onNewTask: () -> Unit = {},
-    onActions: (Agent) -> Unit = {},  // long press: split, zoom, rename, close
+    onActions: (Agent) -> Unit = {},  // ⋮ or long press: pin, split, zoom, rename, close
     notifications: @Composable () -> Unit = {},
     notifyOn: Boolean = false,
     onNotifyMenu: () -> Unit = {},  // the bell: turn off, background setting
     onMachines: () -> Unit = {},  // the machines sheet: add, reconnect, remove
+    onScreen: () -> Unit = {},  // the picture of the Mac's window
     search: String? = null,  // open with the search showing these words (snapshots)
     pins: List<String> = emptyList(),  // pinned agents and tabs ([Pins]): on top, in their order
+    byPlace: Boolean = false,  // grouped by machine and window, not by state
+    onByPlace: (Boolean) -> Unit = {},
 ) {
     // Search: a field under the header; while it holds words, one flat list of what matches.
     var searching by rememberSaveable { mutableStateOf(search != null) }
     var query by rememberSaveable { mutableStateOf(search.orEmpty()) }
     if (searching) BackHandler { searching = false; query = "" }
-    val all = herd?.agents.orEmpty().sortedWith(compareBy({ order.indexOf(it.state) }, { it.tabName }))
+    var folded by rememberSaveable { mutableStateOf(emptyList<String>()) }  // the shelves closed
+    var groupMenu by remember { mutableStateOf(false) }
+    var moreMenu by remember { mutableStateOf(false) }
+    val all = herd?.agents.orEmpty().sortedWith(compareBy({ Shelf.of(it) }, { it.tabName }))
     val filtering = searching && query.isNotBlank()
-    val found = if (filtering) all.filter { it.matches(query) } else all
-    val agents = all
-    // Pinned: their own section on top, out of their machine's or backend's.
+    // Pinned: their own section on top, out of their shelf.
     val (pinned, rest) = splitPinned(all, pins)
-    val appAgents = rest.filter { !it.cli }
-    val cliAgents = rest.filter { it.cli }
-    // The Herdr app's terminals on other machines, or a machine added: grouped by machine.
-    val groups = herd?.let { machineGroups(it, appAgents) }.orEmpty()
-    // Panes of the herdr CLI beside the Herdr app's: a section each.
-    val sections = cliAgents.isNotEmpty() && (appAgents.isNotEmpty() || groups.isNotEmpty())
-    val needs = agents.count { it.state == State.NeedsYou }
-    val working = agents.count { it.state == State.Working }
+    val groups = herd?.let { machineGroups(it, rest.filter { a -> !a.cli }) }.orEmpty()
 
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-        item {
-            Column(Modifier.padding(start = 24.dp, end = 12.dp, top = 20.dp, bottom = 8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        buildAnnotatedString {
-                            append(host.removeSuffix(".local").ifBlank { "Your Mac" })
-                            if (herd != null && herd.layout.isNotBlank()) {
-                                withStyle(SpanStyle(color = Ink.dust.copy(alpha = 0.7f))) { append("  ·  ${herd.layout}") }
-                            }
-                        },
-                        style = Type.small, color = Ink.dust, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (all.isNotEmpty() && !searching) Box(
-                        Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).clickable(role = Role.Button) { searching = true },
-                        contentAlignment = Alignment.Center,
-                    ) { Icon(Icons.Filled.Search, contentDescription = "Search the terminals", tint = Ink.dust, modifier = Modifier.size(19.dp)) }
-                    if (notifyOn) {
-                        Box(
-                            Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).clickable(role = Role.Button, onClick = onNotifyMenu),
-                            contentAlignment = Alignment.Center,
-                        ) { Icon(Icons.Filled.Notifications, contentDescription = "Notifications are on", tint = Ink.dust, modifier = Modifier.size(18.dp)) }
+    if (groupMenu) ActionSheet(
+        title = "Group the terminals", onDismiss = { groupMenu = false },
+        actions = listOf(
+            SheetAction("By state" + if (!byPlace) "  ✓" else "", "What needs you first, then what is ready, working and idle") { groupMenu = false; onByPlace(false) },
+            SheetAction("By place" + if (byPlace) "  ✓" else "", "By machine and window, as they are on the Mac") { groupMenu = false; onByPlace(true) },
+        ),
+    )
+    if (moreMenu) ActionSheet(
+        title = host.removeSuffix(".local").ifBlank { "Your Mac" }, subtitle = herd?.layout?.ifBlank { null }?.let { "Layout $it" },
+        onDismiss = { moreMenu = false },
+        actions = listOfNotNull(
+            if (herd?.app != false) SheetAction("Machines", "Add a machine Herdr runs terminals on over ssh, or manage them") { moreMenu = false; onMachines() } else null,
+            SheetAction("Pair again", "With this Mac or another: scan its code") { moreMenu = false; onPairAgain() },
+        ),
+    )
+
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = if (searching) 24.dp else 108.dp)) {
+            item(key = "head") {
+                Column(Modifier.padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                host.removeSuffix(".local").ifBlank { "Your Mac" }, style = Type.headline.copy(fontSize = 21.sp, lineHeight = 27.sp), color = Ink.text,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(summary(herd), style = Type.small.copy(fontSize = 13.5.sp), color = Ink.dust, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        val tools = listOfNotNull(
+                            if (all.isNotEmpty()) Triple(Glyph.Group, "Group the terminals") { groupMenu = true } else null,
+                            if (groups.isNotEmpty()) Triple(Glyph.Machines, "Machines", onMachines) else null,
+                            if (notifyOn) Triple(Glyph.Bell, "Notifications are on", onNotifyMenu) else null,
+                        )
+                        if (tools.isNotEmpty()) Capsule { tools.forEach { (icon, label, run) -> CapsuleKey(icon, label, run) } }
                     }
-                    // Other machines: their sheet from here (none yet: from New).
-                    if (groups.isNotEmpty()) Box(
-                        Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).clickable(role = Role.Button, onClick = onMachines)
-                            .semantics { contentDescription = "Machines" },
-                        contentAlignment = Alignment.Center,
-                    ) { MachinesIcon(tint = Ink.dust) }
-                    QuietButton("Pair again", onClick = onPairAgain)
-                    QuietButton("New", color = Ink.text, onClick = onNew)
-                }
-                Spacer(Modifier.height(6.dp))
-                val headline = when {
-                    herd == null -> "Looking for the herd…"
-                    needs > 0 -> "$needs needs you"
-                    working > 0 -> "$working working"
-                    agents.isEmpty() -> "No terminals open"
-                    else -> "All quiet"
-                }
-                Text(headline, style = Type.headline, color = if (needs > 0) Ink.yellow else Ink.text)
-                if (herd != null && agents.isEmpty()) {
-                    Spacer(Modifier.height(16.dp))
-                    PrimaryButton("Start a task", modifier = Modifier.padding(end = 12.dp), onClick = onNewTask)
-                }
-                if (problem != null) {
-                    Spacer(Modifier.height(14.dp))
-                    Notice(problem, Modifier.padding(end = 12.dp), action = problemAction)
-                }
-                Spacer(Modifier.height(14.dp))
-                if (searching) {
-                    HerdSearchField(query, onQuery = { query = it }, onClose = { searching = false; query = "" }, modifier = Modifier.padding(end = 12.dp))
-                    Spacer(Modifier.height(8.dp))
+                    if (problem != null) {
+                        Spacer(Modifier.height(14.dp))
+                        Notice(problem, Modifier.padding(end = 8.dp), action = problemAction)
+                    }
+                    if (searching) {
+                        Spacer(Modifier.height(14.dp))
+                        HerdSearchField(query, onQuery = { query = it }, onClose = { searching = false; query = "" })
+                    }
                 }
             }
-        }
-        if (filtering) {
-            if (found.isEmpty()) item(key = "nomatch") {
-                Text(
-                    "Nothing called “${query.trim()}”. Search looks in agents, session titles, tabs, spaces, folders and addresses.",
-                    style = Type.small, color = Ink.dust, modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
-                )
+            if (herd != null && all.isEmpty()) {
+                item(key = "empty") {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 72.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Nothing is running", style = Type.title, color = Ink.text)
+                        Text("Give an agent something to do. It works on the Mac, you follow it from here.", style = Type.small, color = Ink.dust, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp, bottom = 20.dp))
+                        PrimaryButton("Start a task", onClick = onNewTask)
+                    }
+                }
             }
-            items(found, key = { it.terminal }) { agent ->
-                AgentRow(agent, onClick = { onOpen(agent) }, onLongClick = { onActions(agent) }, where = true, pinned = agent in pinned)
+            val row: @Composable (Agent) -> Unit = { agent -> AgentRow(agent, onClick = { onOpen(agent) }, onActions = { onActions(agent) }) }
+            if (filtering) {
+                val found = all.filter { it.matches(query) }
+                if (found.isEmpty()) item(key = "nomatch") {
+                    Text(
+                        "Nothing called “${query.trim()}”. Search looks in agents, session titles, tabs, spaces, folders and addresses.",
+                        style = Type.small, color = Ink.dust, modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                    )
+                }
+                items(found, key = { it.terminal }) { agent ->
+                    AgentRow(agent, onClick = { onOpen(agent) }, onActions = { onActions(agent) }, pinned = agent in pinned, state = true)
+                }
+                item { notifications() }
+                return@LazyColumn
             }
-            item { notifications() }
-            return@LazyColumn
-        }
-        if (pinned.isNotEmpty()) {
-            item(key = "b:pinned") { PinnedHeader(pinned.size) }
-            items(pinned, key = { it.terminal }) { agent ->
-                AgentRow(agent, onClick = { onOpen(agent) }, onLongClick = { onActions(agent) }, where = true)
+            fun shelf(key: String, label: String, icon: ImageVector, color: Color, agents: List<Agent>, state: Boolean = false) {
+                val open = key !in folded
+                item(key = "h:$key") { ShelfHeader(label, icon, color, agents.size, open) { folded = if (open) folded + key else folded - key } }
+                if (open) items(agents, key = { it.terminal }) { agent ->
+                    AgentRow(agent, onClick = { onOpen(agent) }, onActions = { onActions(agent) }, state = state)
+                }
             }
-            // What isn't pinned: under a heading of its own, unless something else heads it.
-            if (!sections && groups.isEmpty() && rest.isNotEmpty()) item(key = "b:rest") { PinnedHeader(rest.size, label = "Everything else") }
-        }
-        if (sections) item(key = "b:app") {
-            val spaces = appAgents.map { it.spaceId }.distinct().size
-            BackendHeader("Herdr app", if (spaces > 0) plural(spaces, "space") else null, appAgents.size)
-        }
-        val row: @Composable (Agent) -> Unit = { agent -> AgentRow(agent, onClick = { onOpen(agent) }, onLongClick = { onActions(agent) }) }
-        if (groups.isEmpty()) {
-            byKind(if (sections) appAgents else rest, "main", row)
-        } else groups.forEach { group ->
-            item(key = "m:" + group.name) { MachineHeader(group, onClick = onMachines) }
-            byKind(group.agents, "m:" + group.name, row)
-        }
-        if (sections) {
-            item(key = "b:cli") {
-                val spaces = herd?.workspaces?.size?.takeIf { it > 0 } ?: cliAgents.map { it.spaceId }.distinct().size
-                BackendHeader("herdr CLI", plural(spaces, "workspace"), cliAgents.size)
+            if (pinned.isNotEmpty()) shelf("pinned", "Pinned", PinIcon, Ink.dust, pinned, state = true)
+            if (byPlace) byPlace(herd, rest, groups, onMachines, row)
+            else {
+                // A machine that can't be reached says so, wherever its terminals are.
+                groups.filter { it.state != "connected" }.forEach { group ->
+                    item(key = "m:" + group.name) { MachineHeader(group, onClick = onMachines) }
+                }
+                shelves(rest).forEach { (s, agents) -> shelf(s.name, s.label, s.icon, s.color, agents) }
             }
-            byKind(cliAgents, "cli", row)
+            item { Spacer(Modifier.height(12.dp)); notifications() }
         }
-        if (agents.isNotEmpty()) item {
-            Text(
-                "Press and hold a terminal to pin it or its tab on top, split, zoom, rename or close it.",
-                style = Type.small, color = Ink.dust.copy(alpha = 0.7f),
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp),
-            )
+
+        // Over the list: search, the Mac's window and the rest at the left, a new task at the right.
+        if (!searching) Row(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Brush.verticalGradient(0f to Ink.night.copy(alpha = 0f), 0.55f to Ink.night.copy(alpha = 0.92f), 1f to Ink.night))
+                .padding(start = 16.dp, end = 16.dp, top = 28.dp, bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Capsule {
+                if (all.isNotEmpty()) CapsuleKey(Glyph.Search, "Search the terminals") { searching = true }
+                CapsuleKey(Glyph.Screen, "The Mac's window", onScreen)
+                CapsuleKey(Glyph.More, "More") { moreMenu = true }
+            }
+            Spacer(Modifier.weight(1f))
+            Box(
+                Modifier.size(56.dp).clip(CircleShape).background(Ink.text).clickable(role = Role.Button, onClick = onNew),
+                contentAlignment = Alignment.Center,
+            ) { Icon(Glyph.Plus, contentDescription = "New", tint = Ink.night, modifier = Modifier.size(26.dp)) }
         }
-        item { notifications() }
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/** A few round keys in one raised pill. */
 @Composable
-private fun AgentRow(agent: Agent, onClick: () -> Unit, onLongClick: () -> Unit, where: Boolean = false, pinned: Boolean = false) {
+private fun Capsule(content: @Composable () -> Unit) {
+    Row(
+        Modifier.clip(RoundedCornerShape(26.dp)).background(Ink.pen).border(1.dp, Ink.rule, RoundedCornerShape(26.dp)).padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) { content() }
+}
+
+@Composable
+private fun CapsuleKey(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(46.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Icon(icon, contentDescription = label, tint = Ink.text, modifier = Modifier.size(21.dp)) }
+}
+
+/** A shelf's heading: its state's mark and name; tap to fold it, its count shows then. */
+@Composable
+private fun ShelfHeader(label: String, icon: ImageVector, color: Color, count: Int, open: Boolean, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick, onLongClickLabel = "Pin, split, zoom, rename or close")
-            .padding(horizontal = 24.dp, vertical = 12.dp),
+            .padding(start = 8.dp, end = 8.dp, top = 14.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClickLabel = if (open) "Fold" else "Show", onClick = onClick)
+            .heightIn(min = 40.dp)
+            .padding(start = 17.dp, end = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        EarTag(agent)
-        Spacer(Modifier.width(18.dp))
+        Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(20.dp))
+        Text(label, style = Type.label, color = Ink.dust, modifier = Modifier.weight(1f))
+        if (!open) Text(count.toString(), style = Type.small, color = Ink.dust, modifier = Modifier.padding(end = 8.dp))
+        Icon(Glyph.Down, contentDescription = null, tint = Ink.dust, modifier = Modifier.size(16.dp).rotate(if (open) 0f else -90f))
+    }
+}
+
+/** By machine, or the Herdr app's window and the herdr CLI: a section each, agents before shells. */
+private fun LazyListScope.byPlace(herd: Herd?, rest: List<Agent>, groups: List<MachineGroup>, onMachines: () -> Unit, row: @Composable (Agent) -> Unit) {
+    val appAgents = rest.filter { !it.cli }
+    val cliAgents = rest.filter { it.cli }
+    // Panes of the herdr CLI beside the Herdr app's: a section each.
+    val sections = cliAgents.isNotEmpty() && (appAgents.isNotEmpty() || groups.isNotEmpty())
+    if (sections) item(key = "b:app") {
+        val spaces = appAgents.map { it.spaceId }.distinct().size
+        BackendHeader("Herdr app", if (spaces > 0) plural(spaces, "space") else null, appAgents.size)
+    }
+    if (groups.isEmpty()) byKind(if (sections) appAgents else rest, "main", row)
+    else groups.forEach { group ->
+        item(key = "m:" + group.name) { MachineHeader(group, onClick = onMachines) }
+        byKind(group.agents, "m:" + group.name, row)
+    }
+    if (sections) {
+        item(key = "b:cli") {
+            val spaces = herd?.workspaces?.size?.takeIf { it > 0 } ?: cliAgents.map { it.spaceId }.distinct().size
+            BackendHeader("herdr CLI", plural(spaces, "workspace"), cliAgents.size)
+        }
+        byKind(cliAgents, "cli", row)
+    }
+}
+
+/**
+ * A terminal: its tag, what it works on (its session's title, else its
+ * name), and under it whose it is and where. [state]: its state in words,
+ * where its heading doesn't say it.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun AgentRow(agent: Agent, onClick: () -> Unit, onActions: () -> Unit, pinned: Boolean = false, state: Boolean = false) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onActions, onLongClickLabel = "Pin, split, zoom, rename or close")
+            .padding(start = 12.dp, top = 9.dp, bottom = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AgentMark(agent)
+        Spacer(Modifier.width(15.dp))
         Column(Modifier.weight(1f)) {
-            // "tego · Fix the nav bar": the session's title after the agent's name.
             Text(
-                buildAnnotatedString {
-                    append(if (agent.session != null) agent.name else agent.title)
-                    agent.session?.let { withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = Ink.text.copy(alpha = 0.82f))) { append("  ·  $it") } }
-                },
-                style = Type.title, color = Ink.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                agent.session ?: agent.title, style = Type.title.copy(fontSize = 16.sp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = if (agent.state == State.Idle) Ink.text.copy(alpha = 0.82f) else Ink.text,
             )
-            Spacer(Modifier.height(3.dp))
             Text(
                 buildAnnotatedString {
-                    if (pinned) withStyle(SpanStyle(color = Ink.dust)) { append("Pinned  ·  ") }
-                    withStyle(SpanStyle(color = if (agent.state == State.Idle) Ink.dust else agent.state.tagColor())) { append(agent.state.word) }
-                    withStyle(SpanStyle(color = Ink.dust)) {
-                        // A herdr CLI pane: its workspace too, "api / Tab 2".
-                        val tab = if (agent.tabName.all(Char::isDigit)) "Tab ${agent.tabName}" else agent.tabName
-                        append(if (agent.cli) "  ·  ${agent.spaceName} / $tab" else "  ·  Tab ${agent.tabName}")
-                        // In search results, out of their machine's group: the machine.
-                        if (where && agent.machine.isNotEmpty()) append(", ${agent.machine}")
-                        if (agent.tabActive) append(", on screen")
+                    if (state) {
+                        withStyle(SpanStyle(color = agent.state.tagColor())) { append(agent.state.word) }
+                        append("  ·  ")
                     }
+                    // A herdr CLI pane: its workspace too, "api / Tab 2".
+                    val tab = if (agent.tabName.all(Char::isDigit)) "Tab ${agent.tabName}" else agent.tabName
+                    append(
+                        listOfNotNull(
+                            if (pinned) "Pinned" else null,
+                            if (agent.session != null) agent.name else agent.app.takeIf { agent.label != null && it != agent.label },
+                            if (agent.cli) "${agent.spaceName} / $tab" else tab,
+                            agent.machine.ifEmpty { null },
+                            if (agent.tabActive) "on screen" else null,
+                        ).joinToString("  ·  "),
+                    )
                 },
-                style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = Type.small, color = Ink.dust, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
+        Box(
+            Modifier.size(44.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onActions),
+            contentAlignment = Alignment.Center,
+        ) { Icon(Glyph.MoreDown, contentDescription = "Pin, split, zoom, rename or close", tint = Ink.dust.copy(alpha = 0.8f), modifier = Modifier.size(18.dp)) }
     }
 }
 
@@ -417,21 +532,21 @@ private fun HerdSearchField(query: String, onQuery: (String) -> Unit, onClose: (
         Row(
             Modifier
                 .weight(1f)
-                .height(44.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .height(46.dp)
+                .clip(RoundedCornerShape(23.dp))
                 .background(Ink.pen)
-                .border(1.dp, Ink.rule, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp),
+                .border(1.dp, Ink.rule, RoundedCornerShape(23.dp))
+                .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Filled.Search, contentDescription = null, tint = Ink.dust, modifier = Modifier.size(18.dp))
+            Icon(Glyph.Search, contentDescription = null, tint = Ink.dust, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             BasicTextField(
                 value = query,
                 onValueChange = onQuery,
                 singleLine = true,
                 textStyle = Type.body.copy(color = Ink.text),
-                cursorBrush = SolidColor(Ink.yellow),
+                cursorBrush = SolidColor(Ink.text),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 modifier = Modifier.weight(1f).focusRequester(focus),
                 decorationBox = { inner ->
@@ -443,9 +558,9 @@ private fun HerdSearchField(query: String, onQuery: (String) -> Unit, onClose: (
             )
         }
         Box(
-            Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).clickable(role = Role.Button, onClick = onClose),
+            Modifier.size(46.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClose),
             contentAlignment = Alignment.Center,
-        ) { Icon(Icons.Filled.Close, contentDescription = "Close the search", tint = Ink.text) }
+        ) { Icon(Glyph.Close, contentDescription = "Close the search", tint = Ink.text, modifier = Modifier.size(20.dp)) }
     }
 }
 
@@ -458,7 +573,7 @@ private fun plural(n: Int, word: String) = if (n == 1) "1 $word" else "$n ${word
 @Composable
 private fun BackendHeader(label: String, detail: String?, count: Int) {
     Row(
-        Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 6.dp),
+        Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         MachineDot("connected")
@@ -474,7 +589,6 @@ private fun BackendHeader(label: String, detail: String?, count: Int) {
     }
 }
 
-/** The heading of the pinned agents and tabs (or, [label], of the rest after them). */
 /**
  * One group's terminals: its agents first, then its shells, each under a
  * small heading when both are there ([group]: unique keys per group).
@@ -492,28 +606,13 @@ private fun LazyListScope.byKind(terminals: List<Agent>, group: String, row: @Co
 @Composable
 private fun KindHeader(label: String, count: Int) {
     Row(
-        Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 10.dp, bottom = 2.dp),
+        Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, style = Type.small, color = Ink.dust)
         Spacer(Modifier.width(10.dp))
         Box(Modifier.weight(1f).height(1.dp).background(Ink.rule))
         Spacer(Modifier.width(10.dp))
-        Text(count.toString(), style = Type.small, color = Ink.dust)
-    }
-}
-
-@Composable
-private fun PinnedHeader(count: Int, label: String = "Pinned") {
-    Row(
-        Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (label == "Pinned") {
-            Icon(PinIcon, contentDescription = null, tint = Ink.yellow, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(7.dp))
-        }
-        Text(label, style = Type.label, color = Ink.text, maxLines = 1, modifier = Modifier.weight(1f))
         Text(count.toString(), style = Type.small, color = Ink.dust)
     }
 }

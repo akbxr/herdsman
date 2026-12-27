@@ -17,55 +17,76 @@ First idea was the usual agent dashboard: cards with a status pill and a
 dot. That works for any monitoring app, so it says nothing about Herdr.
 The tags keep the same information but come from the subject.
 
+Since the redesign the tags are small and grey, with the program's initial and
+a dot for its state. Only a tag that needs you is yellow all over. Eleven big
+coloured tags at once said nothing; one yellow one among grey ones does.
+
 ## Tokens
 
-Colors are taken from Tokyo Night Storm, the theme on akbar's Mac, so the
-phone reads as the same place.
+A near-black, almost neutral ground. The state colors are Tokyo Night's, as on
+akbar's Mac, and they are the only color on a screen. The terminal keeps its
+own Storm background (`#24283b`): it is the Mac's.
 
 | Name | Hex | Use |
 |---|---|---|
-| Pasture night | `#1f2335` | screen background |
-| Pen | `#292e42` | raised surfaces: key strip, input, terminal well |
-| Ink | `#c0caf5` | text |
-| Dust | `#737aa2` | secondary text, idle tags |
+| Night | `#0e0f13` | screen background |
+| Well | `#15161b` | sunk: code, folded tool runs, a picture's ground |
+| Pen | `#1b1d23` | raised: your messages, the message box, pills, sheets |
+| Rule | `#2c2f38` | hairlines, the selected tab |
+| Ink | `#e6e8ee` | text, and the one main action on a screen |
+| Dust | `#8f94a3` | secondary text, idle |
 | Tag yellow | `#e0af68` | needs you (blocked): the one loud color |
-| Working blue | `#7aa2f7` | working tags |
-| Done mint | `#9ece6a` | finished turn, unseen |
+| Working blue | `#7aa2f7` | working |
+| Done mint | `#9ece6a` | finished turn, unseen: ready to review |
 
 Type:
-- **Martian Mono** (display, used sparingly): tag numbers and the one
-  headline ("1 needs you"). Wide and stamped, like embossed plastic.
-- **Atkinson Hyperlegible** (body): names, labels, buttons. Made for reading
-  at small sizes on a phone in daylight.
-- **JetBrains Mono** (terminal): what the terminal shows, the same face as
-  Herdr's terminals.
+- **The phone's own sans**: everything you read. It has every weight, and is
+  what the phone draws best.
+- **Martian Mono**: only what is stamped on a tag.
+- **JetBrains Mono**: the terminal, code, commands.
+
+Icons are one family of 1.8-weight lines (Icons.kt), after Lucide.
 
 ## Layout
 
 ```
-Herd                          Agent (tap a tag)
+Herd                          Agent (tap a row)
 ┌─────────────────────────┐   ┌─────────────────────────┐
-│ AKBARs-MacBook · online │   │ ←  t12  tego    On Mac ▸│
-│ 1 needs you             │   │┌───────────────────────┐│
-│                         │   ││ terminal text         ││
-│ ╭─o─╮ tego              │   ││ (scrolls, newest at   ││
-│ │t12│ Tab 1 · Needs you │   ││  the bottom)          ││
-│ ╰───╯                   │   │└───────────────────────┘│
-│ ╭─o─╮ claude-code       │   │ Esc  ↑  ↓  Tab  ^C  ⏎  │
-│ │t14│ Tab 2 · Idle      │   │ [Message tego…   ] Send │
-│ ╰───╯                   │   └─────────────────────────┘
-├─────────────────────────┤
-│  Herd        Screen     │   Screen: the Mac window as a
-└─────────────────────────┘   picture, pinch to zoom.
+│ AKBARs-MacBook   (≡ ☰ ♪)│   │ ‹ T  Fix the nav bar ⌕ ⋮│
+│ 1 needs you · 2 working │   │      Working · tego · t3│
+│                         │   │ ( Chat | Changes | Term )│
+│ ! Needs you           ⌄ │   │         (your message)  │
+│ T  Fix the nav bar    ⋮ │   │ › Ran 6 commands        │
+│    tego · Tab 1         │   │ [▦][▦][▦▶]              │
+│ ✓ Ready to review     ⌄ │   │ The answer, plain text  │
+│ O  api refactor       ⋮ │   │ (Esc)(continue)(yes)    │
+│ ◑ Working             ⌄ │   │ ╭─────────────────────╮ │
+│                         │   │ │ Message, @files…    │ │
+│ (⌕ ▭ …)             (+) │   │ │ +  Opus · high ⌄  ↑ │ │
+└─────────────────────────┘   └─────────────────────────┘
 ```
 
-The herd is sorted by what needs you: needs you, working, done, idle.
+The herd is shelves by state, what needs you first; a shelf folds. By machine
+and window is a choice away. The bar floats at the thumb: search, the Mac's
+window, more, and the one filled button, New.
 
-## The agent screen is a terminal
+In the chat, only you have a bubble. Answers are the page. Tool runs say what
+they did in words and fold to one line; a failed call shows its result without
+asking.
 
-Tapping a tag opens the terminal itself, not a transcript of it: the same
-bytes the Mac's Herdr gets, drawn by xterm.js in the Mac's colors, and the
-phone's keyboard typing into it. Around it, only what a phone keyboard lacks
+## Pictures and videos
+
+Work is often looked at, not read: renders, screenshots, sheets of frames.
+What a tool looked at is a row of small ones under its calls. What an answer
+names is large, over its file's name. The Mac sends each one's size with the
+chat, so nothing moves when it loads. The viewer goes through all of the
+conversation's, and a short video plays again from its start.
+
+## The terminal
+
+An agent opens on its chat, a shell on its terminal. That is the terminal
+itself: the same bytes the Mac's Herdr gets, drawn by xterm.js in the Mac's
+colors, and the phone's keyboard typing into it. Around it, only what a phone keyboard lacks
 (Esc, Tab, sticky Ctrl, arrows, Enter, Paste) and one plain line saying whose
 size it has, because the program reflows when the phone takes over and that
 should never be a surprise.
@@ -73,9 +94,9 @@ should never be a surprise.
 ## Signature
 
 The ear tags, and one motion tied to them: a tag that turns yellow swings
-once on its hole, the way a tag moves when the animal turns its head. No
-other animation in the app. With animations turned off in Android settings
-it does not swing.
+once on its hole, the way a tag moves when the animal turns its head. Else
+only what is still going moves: a working agent's dot, a light over what
+runs. With animations turned off in Android settings it does not swing.
 
 ## Copy
 

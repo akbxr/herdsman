@@ -10,7 +10,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -198,42 +197,30 @@ private fun App(link: String?, onLinkUsed: () -> Unit, openFromNotification: Str
         val pins = remember(host) { Pins(context, host) }
         actionsFor?.let { PaneActions(a, it, scope, onDismiss = { actionsFor = null }, onProblem = tell, pins = pins) }
 
-        Column(Modifier.fillMaxSize()) {
-            Box(Modifier.weight(1f)) {
-                when (section) {
-                    Section.Herd -> HerdScreen(
-                        host = host,
-                        herd = herd,
-                        problem = problem,
-                        problemAction = problemAction,
-                        onOpen = { openTerminal = it.terminal },
-                        onPairAgain = { Watch.stop(context); pairing.forget(); notify = false; api = null; herd = null },
-                        onNew = { newMenu = true },
-                        onNewTask = { newTask = true },
-                        onActions = { actionsFor = it },
-                        notifications = { NotificationsRow(on = notify, onChange = setNotify) },
-                        notifyOn = notify,
-                        onNotifyMenu = { notifyMenu = true },
-                        onMachines = { machinesSheet = true },
-                        pins = pins.keys,
-                    )
-                    Section.Screen -> ScreenScreen(api = a, herd = herd)
-                }
-            }
-            SectionBar(
-                current = section,
-                needsYou = herd?.agents?.count { it.state == State.NeedsYou } ?: 0,
-                onSelect = { section = it },
-            )
+        if (section == Section.Screen) {
+            BackHandler { section = Section.Herd }
+            ScreenScreen(api = a, herd = herd, onBack = { section = Section.Herd })
+            return@Box
         }
+        var byPlace by remember { mutableStateOf(pairing.byPlace) }
+        HerdScreen(
+            host = host,
+            herd = herd,
+            problem = problem,
+            problemAction = problemAction,
+            onOpen = { openTerminal = it.terminal },
+            onPairAgain = { Watch.stop(context); pairing.forget(); notify = false; api = null; herd = null },
+            onNew = { newMenu = true },
+            onNewTask = { newTask = true },
+            onActions = { actionsFor = it },
+            notifications = { NotificationsRow(on = notify, onChange = setNotify) },
+            notifyOn = notify,
+            onNotifyMenu = { notifyMenu = true },
+            onMachines = { machinesSheet = true },
+            onScreen = { section = Section.Screen },
+            pins = pins.keys,
+            byPlace = byPlace,
+            onByPlace = { byPlace = it; pairing.byPlace = it },
+        )
     }
-}
-
-@Composable
-private fun SectionBar(current: Section, needsYou: Int, onSelect: (Section) -> Unit) {
-    BottomBar(
-        items = listOf("Herd" to (current == Section.Herd), "Screen" to (current == Section.Screen)),
-        badge = if (needsYou > 0) needsYou.toString() else null,
-        onSelect = { onSelect(if (it == 0) Section.Herd else Section.Screen) },
-    )
 }
