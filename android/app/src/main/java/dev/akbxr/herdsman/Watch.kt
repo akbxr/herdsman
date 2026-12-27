@@ -21,15 +21,22 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -103,6 +110,10 @@ class WatchService : Service() {
     private lateinit var host: String
     // A network change (Tailscale back on) cuts a wait between tries short.
     private val kick = Channel<Unit>(Channel.CONFLATED)
+    // Another network (Wi-Fi to mobile data): the request held on the old one
+    // may never hear anything again. It is asked anew at once.
+    private val network = MutableStateFlow(0L)
+    private var defaultNetwork: DefaultNetwork? = null
     private var stopWatchingNet: () -> Unit = {}
     private var api: Api? = null
 
@@ -117,6 +128,8 @@ class WatchService : Service() {
             if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0,
         )
         stopWatchingNet = Net.watch(this) { kick.trySend(Unit) }
+        network.value = DefaultNetwork.now(this)
+        defaultNetwork = DefaultNetwork(this) { network.value = it }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -126,6 +139,7 @@ class WatchService : Service() {
 
     override fun onDestroy() {
         stopWatchingNet()
+        defaultNetwork?.stop()
         scope.cancel()
         super.onDestroy()
     }
@@ -138,7 +152,7 @@ class WatchService : Service() {
         var failures = 0
         while (scope.isActive) {
             try {
-                val r = api.events(cursor)
+                val r = onThisNetwork { api.events(cursor) } ?: continue
                 if (failures > 0) updateOngoing("Watching $host")
                 failures = 0
                 if (cursor == null || r.reset) {
@@ -164,6 +178,21 @@ class WatchService : Service() {
                 )
                 withTimeoutOrNull(minOf(30_000L, 2_000L * failures)) { kick.receive() }
             }
+        }
+    }
+
+    /** What [ask] gives; null when the phone moved to another network meanwhile (and [ask] is given up). */
+    private suspend fun <T : Any> onThisNetwork(ask: suspend () -> T): T? = coroutineScope {
+        val on = network.value
+        val asked = async { runCatching { ask() } }
+        val moved = launch { network.first { it != on && it != 0L }; asked.cancel() }
+        try {
+            asked.await().getOrThrow()
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()  // the watching itself ended
+            null
+        } finally {
+            moved.cancel()
         }
     }
 

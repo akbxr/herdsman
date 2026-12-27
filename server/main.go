@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -21,12 +22,15 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
 )
 
 // version is bumped by release-please; release builds also set it with -ldflags "-X main.version=…".
@@ -55,6 +59,10 @@ type server struct {
 	hasTool      func(name string) bool // whether a program is installed
 	// The transcript the agent in a terminal has open (sessions.go).
 	transcriptOf func(ctx context.Context, terminal string) string
+
+	follows follows // what the phone waits on for changes (follow.go)
+
+	appSock string // the Herdr app's socket: nobody listening there, it isn't asked ("": it always is)
 
 	titles titleCache // the session titles of the agents' terminals (titles.go)
 
@@ -162,10 +170,14 @@ func main() {
 	host, _ := os.Hostname()
 
 	s := &server{token: token, tokenFile: *tokenFile, herdr: findTool("herdr-app"), hc: findTool("hc"), herdrSock: defaultHerdrSock(),
-		routes: localRoutes(*addr, *lan)}
+		appSock: filepath.Join(homeDir(), ".config", "herdr-app", "herdr-app.sock"),
+		routes:  localRoutes(*addr, *lan)}
 	if s.shotDir, err = os.MkdirTemp("", "herdsman-"); err != nil {
 		log.Fatal(err)
 	}
+	// Stopped (launchd says SIGTERM), it takes along what it started and made:
+	// hc events would stay behind until the next event.
+	ctx, _ := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer os.RemoveAll(s.shotDir)
 
 	mux := http.NewServeMux()
@@ -215,14 +227,15 @@ func main() {
 	mux.HandleFunc("POST /api/herdr", s.auth(s.herdrControl))
 
 	s.events = newEventHub(s.hc)
-	go s.events.run(context.Background())
-	go s.herdrEvents(context.Background()) // the herdr CLI's agents, into the same hub
+	go s.events.run(ctx)
+	go s.herdrEvents(ctx) // the herdr CLI's agents, into the same hub
 	if *awake {
 		s.awake = &keepAwake{hub: s.events, bin: "/usr/bin/caffeinate", linger: awakeLinger}
-		go s.awake.run(context.Background())
+		go s.awake.run(ctx)
 	}
 
-	srv := &http.Server{Handler: logRequests(mux), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: logRequests(mux), ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout: 3 * time.Minute} // a connection nobody uses goes, and its goroutine
 	// The QR code is for a person at a terminal, not for launchd's log.
 	if isTerminal(os.Stdout) {
 		go func() {
@@ -234,7 +247,15 @@ func main() {
 			}
 		}()
 	}
-	log.Fatal(listenPlan{fixed: *addr, lan: *lan}.serve(srv))
+	ended := make(chan error, 1)
+	go func() { ended <- listenPlan{fixed: *addr, lan: *lan}.serve(srv) }()
+	select {
+	case err := <-ended:
+		os.RemoveAll(s.shotDir)
+		log.Fatal(err)
+	case <-ctx.Done():
+		time.Sleep(200 * time.Millisecond) // for what ctx ends to be gone
+	}
 }
 
 func defaultTokenFile() string {
@@ -308,17 +329,24 @@ func tailscaleIP() string {
 
 // cgnatIP returns the first interface address in 100.64.0.0/10.
 func cgnatIP() string {
-	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+	if ips := cgnatIPs(); len(ips) > 0 {
+		return ips[0]
+	}
+	return ""
+}
+
+// cgnatIPs returns this Mac's addresses in 100.64.0.0/10.
+func cgnatIPs() (out []string) {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return ""
+		return nil
 	}
 	for _, a := range addrs {
 		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && cgnat.Contains(n.IP) {
-			return n.IP.String()
+			out = append(out, n.IP.String())
 		}
 	}
-	return ""
+	return out
 }
 
 func (s *server) auth(h http.HandlerFunc) http.HandlerFunc {
@@ -330,6 +358,9 @@ func (s *server) auth(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		h(w, r)
+		if r.Method != http.MethodGet {
+			s.lookAgain() // what the phone did, it wants to see
+		}
 	}
 }
 
@@ -419,83 +450,253 @@ func (s *server) ping(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": "true", "version": version, "host": host, "awake": s.awake != nil && s.awake.on(), "routes": s.routes.routes()})
 }
 
-// state is what the phone polls: the window (status) and its spaces, tabs
-// and terminals (ls), in one request; with the herdr CLI running, its
+// state is what the phone shows first: the window (status) and its spaces,
+// tabs and terminals (ls), in one request; with the herdr CLI running, its
 // session too (herdr: session.snapshot's snapshot). Either one alone is
 // enough: it fails only when neither the Herdr app nor the herdr CLI answers.
+// With ?wait= it is held until something in it changes (follow.go), and holds
+// only what the phone shows.
 func (s *server) state(w http.ResponseWriter, r *http.Request) {
+	if wait, ok := waitOf(r); ok {
+		s.held(w, r, wait, "state", s.lookAtState, 0, func(val any) (answer, error) {
+			v := val.(map[string]any)
+			return answer{v["version"].(string), func() any { return v }}, nil
+		})
+		return
+	}
+	reply, err := s.stateNow(r.Context(), s.machinesRaw)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSONGzip(w, r, reply)
+}
+
+const (
+	stateEvery    = 2 * time.Second // how often the herd is looked at besides when an agent or a pane changes
+	machinesEvery = 6 * time.Second // the machines, while there are none but this Mac
+)
+
+// stateShape: the parts of the state the phone reads. The rest (how far a
+// pane is scrolled, sizes, revisions) changes all the time for nothing.
+var stateShape = shape{
+	"status": {"layout": nil},
+	"ls": {"spaces": {"id": nil, "name": nil, "active": nil, "machine": nil,
+		"tabs": {"id": nil, "name": nil, "active": nil,
+			"terminals": {"terminal": nil, "pane": nil, "app": nil, "name": nil, "status": nil}}}},
+	"herdr": {"focused_workspace_id": nil, "focused_tab_id": nil,
+		"workspaces": {"workspace_id": nil, "label": nil, "number": nil, "focused": nil},
+		"tabs":       {"tab_id": nil, "label": nil, "number": nil, "focused": nil},
+		"panes":      {"pane_id": nil, "tab_id": nil, "workspace_id": nil, "agent_status": nil, "terminal_title": nil, "cwd": nil, "foreground_cwd": nil},
+		"agents":     {"pane_id": nil, "tab_id": nil, "workspace_id": nil, "agent": nil, "agent_status": nil, "terminal_title": nil}},
+	"machines": nil,
+	"titles":   nil,
+}
+
+func (s *server) lookAtState() look {
+	var machines json.RawMessage
+	var asked time.Time
+	list := func(ctx context.Context) (json.RawMessage, error) {
+		if string(machines) == "[]" && time.Since(asked) < machinesEvery {
+			return machines, nil
+		}
+		raw, err := s.machinesRaw(ctx)
+		machines, asked = bytes.TrimSpace(raw), time.Now()
+		return raw, err
+	}
+	return func(ctx context.Context, _ bool) (any, string, time.Duration, error) {
+		reply, err := s.stateNow(ctx, list)
+		if err != nil {
+			return nil, "", stateEvery, err
+		}
+		var whole any
+		b, _ := json.Marshal(reply)
+		if err := json.Unmarshal(b, &whole); err != nil {
+			return nil, "", stateEvery, err
+		}
+		slim := stateShape.only(whole).(map[string]any)
+		if h, ok := slim["herdr"].(map[string]any); ok {
+			stillTitles(h["panes"])
+			stillTitles(h["agents"])
+		}
+		version := sumOf(slim)
+		slim["version"] = version
+		return slim, version, stateEvery, nil
+	}
+}
+
+// stillTitles drops the marks before terminals' titles: programs spin them
+// while they work, and the phone doesn't show them.
+func stillTitles(list any) {
+	l, _ := list.([]any)
+	for _, x := range l {
+		if o, ok := x.(map[string]any); ok {
+			if t, ok := o["terminal_title"].(string); ok {
+				o["terminal_title"] = strings.TrimLeftFunc(t, func(r rune) bool {
+					return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("~/.", r)
+				})
+			}
+		}
+	}
+}
+
+func (s *server) stateNow(ctx context.Context, machinesRaw func(context.Context) (json.RawMessage, error)) (map[string]json.RawMessage, error) {
 	machines := make(chan json.RawMessage, 1) // hc's machines, meanwhile; left out when hc can't say
 	go func() {
-		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		raw, _ := s.machinesRaw(ctx)
+		raw, _ := machinesRaw(ctx)
 		machines <- raw
 	}()
 	herdrSnap := make(chan json.RawMessage, 1) // the herdr CLI's session; left out when it doesn't answer
 	go func() {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		raw, _ := s.herdrSnapshotRaw(ctx)
 		herdrSnap <- raw
 	}()
 	reply := map[string]json.RawMessage{}
 	appErr := func() error {
-		status, err := run(r.Context(), 10*time.Second, s.herdr, "status")
+		if s.appSock != "" && socketDead(s.appSock) {
+			return fmt.Errorf("no Herdr window at %s (is the Herdr window open?)", s.appSock)
+		}
+		status, err := run(ctx, 10*time.Second, s.herdr, "status")
 		if err != nil {
 			return fmt.Errorf("herdr-app status: %w (is the Herdr window open?)", err)
 		}
-		ls, err := run(r.Context(), 10*time.Second, s.herdr, "ls")
+		ls, err := run(ctx, 10*time.Second, s.herdr, "ls")
 		if err != nil {
 			return fmt.Errorf("herdr-app ls: %w", err)
 		}
 		reply["status"], reply["ls"] = status, ls
 		return nil
 	}()
-	if h := <-herdrSnap; h != nil {
+	h, m := <-herdrSnap, <-machines
+	if h != nil {
 		reply["herdr"] = h
 	} else if appErr != nil {
-		writeErr(w, http.StatusBadGateway, appErr)
-		return
+		return nil, appErr
 	}
-	if m := <-machines; m != nil {
+	if m != nil {
 		reply["machines"] = m
 	}
 	// terminal -> the title of the session its agent works in ("herdr:wF:p2": "Fix the nav")
-	if t := s.sessionTitles(r.Context()); len(t) > 0 {
+	if t := s.sessionTitles(ctx); len(t) > 0 {
 		if raw, err := json.Marshal(t); err == nil {
 			reply["titles"] = raw
 		}
 	}
-	writeJSON(w, reply)
+	return reply, nil
 }
 
-// shot sends the window's last frame as a JPEG, scaled down for a phone.
+// socketDead: a socket is there but nobody listens on it: the program that
+// made it is gone. Cheaper to find out than to start a program that says so.
+func socketDead(path string) bool {
+	c, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return errors.Is(err, syscall.ECONNREFUSED)
+	}
+	c.Close()
+	return false
+}
+
+// shot sends the window's last frame as a JPEG, scaled down for a phone; its
+// version in X-Version. With ?wait= (and the version the phone has) it is
+// held until the window shows something else; when it doesn't, 204.
 func (s *server) shot(w http.ResponseWriter, r *http.Request) {
 	maxSide, _ := strconv.Atoi(r.URL.Query().Get("max"))
 	if maxSide < 200 || maxSide > 4000 {
 		maxSide = 1600
 	}
-	png := filepath.Join(s.shotDir, fmt.Sprintf("shot-%d.png", time.Now().UnixNano()))
-	jpg := strings.TrimSuffix(png, ".png") + ".jpg"
-	defer os.Remove(png)
-	defer os.Remove(jpg)
-	if _, err := run(r.Context(), 10*time.Second, s.herdr, "shot", png); err != nil {
-		writeErr(w, http.StatusBadGateway, fmt.Errorf("herdr-app shot: %w", err))
+	wait, ok := waitOf(r)
+	if !ok {
+		jpg, _, err := s.takeShot(r.Context(), maxSide, "")
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeShot(w, jpg, "")
 		return
 	}
-	if _, err := run(r.Context(), 10*time.Second, "/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "75",
-		"-Z", strconv.Itoa(maxSide), png, "--out", jpg); err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("sips: %w", err))
-		return
+	have := r.URL.Query().Get("version")
+	w.Header().Set(waitsHeader, "1")
+	f, leave := s.follow(fmt.Sprintf("shot:%d", maxSide), func() look {
+		var jpg []byte
+		var version string
+		return func(ctx context.Context, _ bool) (any, string, time.Duration, error) {
+			j, v, err := s.takeShot(ctx, maxSide, version)
+			if err != nil {
+				return nil, "", shotEvery, err
+			}
+			if j != nil {
+				jpg, version = j, v
+			}
+			return shotTaken{jpg, version}, version, shotEvery, nil
+		}
+	})
+	defer leave()
+	over := time.NewTimer(wait)
+	defer over.Stop()
+	for {
+		val, changed, err := f.now(r.Context(), have == "")
+		if r.Context().Err() != nil {
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		if t := val.(shotTaken); t.version != have {
+			writeShot(w, t.jpg, t.version)
+			return
+		}
+		if !waitFor(r.Context(), changed, over.C, 0) {
+			w.Header().Set("X-Version", have)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
-	b, err := os.ReadFile(jpg)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
+}
+
+const shotEvery = 3 * time.Second // while the phone shows it
+
+type shotTaken struct {
+	jpg     []byte
+	version string
+}
+
+func writeShot(w http.ResponseWriter, jpg []byte, version string) {
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write(b)
+	if version != "" {
+		w.Header().Set("X-Version", version)
+	}
+	w.Write(jpg)
+}
+
+// takeShot: the window's last frame and its version; no picture when that is
+// the one had.
+func (s *server) takeShot(ctx context.Context, maxSide int, had string) (jpg []byte, version string, err error) {
+	png := filepath.Join(s.shotDir, fmt.Sprintf("shot-%d.png", time.Now().UnixNano()))
+	out := strings.TrimSuffix(png, ".png") + ".jpg"
+	defer os.Remove(png)
+	defer os.Remove(out)
+	if _, err := run(ctx, 10*time.Second, s.herdr, "shot", png); err != nil {
+		return nil, "", fmt.Errorf("herdr-app shot: %w", err)
+	}
+	frame, err := os.ReadFile(png)
+	if err != nil {
+		return nil, "", err
+	}
+	if version = sumBytes(frame); version == had {
+		return nil, version, nil
+	}
+	if _, err := run(ctx, 10*time.Second, "/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "75",
+		"-Z", strconv.Itoa(maxSide), png, "--out", out); err != nil {
+		return nil, "", fmt.Errorf("sips: %w", err)
+	}
+	jpg, err = os.ReadFile(out)
+	return jpg, version, err
 }
 
 // do runs one app command: {"command": "tab.select", "args": {"id": "tb…"}}.

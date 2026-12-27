@@ -383,3 +383,39 @@ func TestReadChatPastTheCap(t *testing.T) {
 		t.Fatal("still reading after 10 s: it asks for the same part again and again")
 	}
 }
+
+// A line longer than everything after it (a picture) in front of too few
+// messages: what comes before it is still read, and reading ends.
+func TestReadChatPastALongLine(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "s.jsonl")
+	var b strings.Builder
+	line := func(i int) {
+		parent := "null"
+		if i > 0 {
+			parent = fmt.Sprintf(`"m%d"`, i-1)
+		}
+		fmt.Fprintf(&b, `{"type":"message","id":"m%d","parent":%s,"message":{"role":"user","content":[{"type":"text","text":"message %d"}]}}`+"\n", i, parent, i)
+	}
+	for i := 0; i < 20; i++ {
+		line(i)
+	}
+	b.WriteString(`{"type":"blob","sha":"x","data":"` + strings.Repeat("A", 14<<20) + `"}` + "\n")
+	for i := 20; i < 25; i++ {
+		line(i)
+	}
+	os.WriteFile(p, []byte(b.String()), 0o600)
+	st, _ := os.Stat(p)
+	done := make(chan []ChatItem, 1)
+	go func() {
+		items, _, _ := readChat("tego", p, st, chatMaxItems)
+		done <- items
+	}()
+	select {
+	case items := <-done:
+		if len(items) != 25 || items[0].Text != "message 0" {
+			t.Errorf("%d items", len(items))
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("still reading")
+	}
+}

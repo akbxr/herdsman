@@ -23,7 +23,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -61,17 +60,20 @@ private fun WindowPicture(api: Api, herd: Herd?, onBack: () -> Unit) {
     var offset by remember { mutableStateOf(Offset.Zero) }
     val scope = rememberCoroutineScope()
 
-    val onScreen = rememberOnScreen()
-    LaunchedEffect(onScreen) {
-        if (!onScreen) return@LaunchedEffect
-        while (true) {
-            runCatching { api.shot() }
-                .onSuccess { picture = it; takenAt = System.currentTimeMillis(); problem = null }
-                .onFailure { problem = it.advice() }
-            delay(3000)
+    var live by remember { mutableStateOf(false) }  // the Mac says when the window shows something else
+    val network by rememberNetwork()
+    WhileOnScreen(api, network) {
+        var version = ""
+        follow(every = { 3000 }, onFailure = { live = false; problem = it.advice() }) {
+            val a = api.shot(version)
+            version = a.version
+            a.value?.let { picture = it; takenAt = System.currentTimeMillis() }
+            live = a.heard != Heard.AtOnce
+            problem = null
+            a.heard
         }
     }
-    LaunchedEffect(Unit) { while (true) { now = System.currentTimeMillis(); delay(1000) } }
+    if (!live) WhileOnScreen { while (true) { now = System.currentTimeMillis(); delay(1000) } }
 
     fun act(block: suspend () -> Unit) {
         scope.launch { runCatching { block() }.onFailure { problem = it.advice() } }
@@ -85,7 +87,7 @@ private fun WindowPicture(api: Api, herd: Herd?, onBack: () -> Unit) {
             BackKey(onBack)
             Column(Modifier.weight(1f)) {
                 Text("The Mac's window", style = Type.title, color = Ink.text)
-                val age = if (takenAt == 0L) "Taking a picture…" else "Pictured ${((now - takenAt) / 1000).coerceAtLeast(0)}s ago · pinch to zoom"
+                val age = if (takenAt == 0L) "Taking a picture…" else if (live) "As it is now · pinch to zoom" else "Pictured ${((now - takenAt) / 1000).coerceAtLeast(0)}s ago · pinch to zoom"
                 Text(age, style = Type.small, color = Ink.dust)
             }
             QuietButton("Next layout", color = Ink.text) { act { api.command("layout.switch") } }

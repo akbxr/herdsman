@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -51,8 +52,9 @@ func gitDo(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true")
 	var stdout, both bytes.Buffer
-	cmd.Stdout = &multi{&stdout, &both}
-	cmd.Stderr = &both
+	var mu sync.Mutex // both are written to at once, each by a goroutine of its own
+	cmd.Stdout = &multi{&mu, []*bytes.Buffer{&stdout, &both}}
+	cmd.Stderr = &multi{&mu, []*bytes.Buffer{&both}}
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(both.String())
 		if ctx.Err() != nil {
@@ -80,9 +82,19 @@ func literal(paths ...string) []string {
 	return out
 }
 
-type multi struct{ a, b *bytes.Buffer }
+type multi struct {
+	mu *sync.Mutex
+	to []*bytes.Buffer
+}
 
-func (m *multi) Write(p []byte) (int, error) { m.a.Write(p); return m.b.Write(p) }
+func (m *multi) Write(p []byte) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, b := range m.to {
+		b.Write(p)
+	}
+	return len(p), nil
+}
 
 // repoRoot: the top of the git repository cwd is in.
 func repoRoot(ctx context.Context, cwd string) (string, error) { return repoRootOn(ctx, host{}, cwd) }

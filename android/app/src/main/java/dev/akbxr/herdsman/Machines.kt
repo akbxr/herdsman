@@ -17,7 +17,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -35,7 +34,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** A machine's state, in words: connected, connecting…, needs login, unreachable. */
@@ -141,13 +139,16 @@ fun MachinesSheet(api: Api, scope: CoroutineScope, onChanged: () -> Unit, onDism
     var hints by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var removeAsk by remember { mutableStateOf<Machine?>(null) }
 
-    // Asked again every few seconds while open: a machine connecting settles.
-    LaunchedEffect(api, tick) {
-        while (true) {
-            runCatching { api.machines() }
-                .onSuccess { machines = it; loadProblem = null }
-                .onFailure { loadProblem = it.advice() }
-            delay(3000)
+    // Followed while open: a machine connecting settles.
+    val network by rememberNetwork()
+    WhileOnScreen(api, tick, network) {
+        var version = ""
+        follow(every = { 3000 }, onFailure = { loadProblem = it.advice() }) {
+            val a = api.machines(version)
+            version = a.version
+            a.value?.let { machines = it }
+            loadProblem = null
+            a.heard
         }
     }
     fun changed() { tick++; onChanged() }

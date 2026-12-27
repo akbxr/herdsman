@@ -13,6 +13,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -53,10 +54,20 @@ const (
 // git's empty tree: what a repository without a commit is compared with.
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
+// GET /api/changes?terminal=t12[&version=…][&wait=25]: what changed in the
+// repository the agent works in. With the version the phone has, same: true
+// when it still is; with wait, held until it isn't (follow.go).
 func (s *server) changes(w http.ResponseWriter, r *http.Request) {
 	t := r.URL.Query().Get("terminal")
 	if !validTerminal(t) {
 		writeErr(w, http.StatusBadRequest, errors.New("need terminal"))
+		return
+	}
+	if wait, ok := waitOf(r); ok {
+		s.held(w, r, wait, "changes:"+t, func() look { return s.lookAtChanges(t) }, 0, func(val any) (answer, error) {
+			res := val.(changesResult)
+			return answer{res.Version, func() any { return res }}, nil
+		})
 		return
 	}
 	fg, err := s.foreground(r, t)
@@ -75,11 +86,91 @@ func (s *server) changes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"same": true, "version": v})
 		return
 	}
-	writeJSON(w, res)
+	writeJSONGzip(w, r, res)
 }
 
+const changesEvery = 4 * time.Second // while the phone shows them
+
+// lookAtChanges reads the changes, and again only when git's list of them or
+// one of the files in it isn't what it was.
+func (s *server) lookAtChanges(t string) look {
+	var last changesResult
+	var mark string // of what last was read from
+	return func(ctx context.Context, _ bool) (any, string, time.Duration, error) {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		began := time.Now()
+		now, err := s.terminalNow(ctx, t)
+		if err != nil {
+			return nil, "", changesEvery, err
+		}
+		h, m := s.hostOf(t), ""
+		if !h.remote() {
+			m = changesMark(ctx, now.fg.Cwd)
+		}
+		if m == "" || m != mark {
+			if last, err = gitChangesOn(ctx, h, now.fg.Cwd); err != nil {
+				mark = ""
+				return nil, "", changesEvery, err
+			}
+			if last.Version == "" {
+				last.Version = "none" // not a repository
+			}
+			mark = m
+		}
+		// A big repository takes git a while: a tenth of the time at most.
+		return last, last.Version, max(changesEvery, 10*time.Since(began)), nil
+	}
+}
+
+// changesMark stands for the state of the repository cwd is in: git's own
+// list of what changed, and each file's size and time. "": it can't tell.
+func changesMark(ctx context.Context, cwd string) string {
+	if cwd == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	top, err := git(ctx, cwd, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return ""
+	}
+	root := strings.TrimSpace(string(top))
+	list, err := git(ctx, root, "status", "--porcelain=v2", "--branch", "--untracked-files=all", "--no-renames", "-z")
+	if err != nil {
+		return ""
+	}
+	sum := sha1.New()
+	fmt.Fprintf(sum, "%s\x00%s\x00", cwd, root)
+	sum.Write(list)
+	for n, rec := range strings.Split(string(list), "\x00") {
+		if n >= 2000 {
+			return "" // too many to look at one by one
+		}
+		fields := 0 // before the path
+		switch {
+		case strings.HasPrefix(rec, "1 "):
+			fields = 8
+		case strings.HasPrefix(rec, "u "):
+			fields = 10
+		case strings.HasPrefix(rec, "? "):
+			fields = 1
+		default:
+			continue
+		}
+		if parts := strings.SplitN(rec, " ", fields+1); len(parts) == fields+1 {
+			if fi, err := os.Lstat(filepath.Join(root, parts[fields])); err == nil {
+				fmt.Fprintf(sum, "%d %d\x00", fi.Size(), fi.ModTime().UnixNano())
+			}
+		}
+	}
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
+// git runs one of git's reading commands. It takes no lock: refreshing the
+// index in passing could make the agent's own git fail.
 func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).Output()
+	return exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", dir}, args...)...).Output()
 }
 
 func gitChanges(ctx context.Context, cwd string) changesResult {

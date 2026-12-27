@@ -65,6 +65,41 @@ object Net {
     }
 }
 
+/**
+ * The network requests leave by, as a number: another one (Wi-Fi to mobile
+ * data, a VPN up or down) means the connections open now are dead or on
+ * their way out, and a held request would wait on one for nothing. 0: none.
+ */
+class DefaultNetwork(context: Context, onChange: (Long) -> Unit) {
+    private val cm = context.getSystemService(ConnectivityManager::class.java)
+    private val cb = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = onChange(network.networkHandle)
+        override fun onLost(network: Network) = onChange(0)
+    }
+
+    init { runCatching { cm?.registerDefaultNetworkCallback(cb) } }
+
+    fun stop() { runCatching { cm?.unregisterNetworkCallback(cb) } }
+
+    companion object {
+        fun now(context: Context): Long =
+            runCatching { context.getSystemService(ConnectivityManager::class.java)?.activeNetwork?.networkHandle }.getOrNull() ?: 0
+    }
+}
+
+/** [DefaultNetwork] as state: what is asked keys on it, and starts again on another network. */
+@Composable
+fun rememberNetwork(): State<Long> {
+    val context = LocalContext.current
+    val state = remember { mutableStateOf(DefaultNetwork.now(context)) }
+    DisposableEffect(context) {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val net = DefaultNetwork(context) { n -> main.post { state.value = n } }
+        onDispose { net.stop() }
+    }
+    return state
+}
+
 /** The link now, kept up to date while on screen. */
 @Composable
 fun rememberLink(): State<Link> {

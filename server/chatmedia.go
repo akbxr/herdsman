@@ -637,11 +637,40 @@ func (b *chatBuilder) look(p string) string {
 	return ""
 }
 
-// answer: an answer's text with the pictures and videos it names. A
-// markdown image that is shown leaves the text: it would be there twice.
-func (b *chatBuilder) answer(text string) ChatItem {
+// lookOnce: files, asked once per path and build. An answer's names are looked
+// for in every folder the conversation went to, mostly in vain and the same
+// ones again and again; a folder that is gone (here) is asked about once too.
+func lookOnce(files func(string) string, here bool) func(string) string {
+	ids, dirs := map[string]string{}, map[string]bool{}
+	return func(p string) string {
+		id, ok := ids[p]
+		if ok {
+			return id
+		}
+		if dir := path.Dir(p); here && strings.HasPrefix(dir, "/") {
+			there, known := dirs[dir]
+			if !known {
+				_, err := os.Stat(dir)
+				there = err == nil
+				dirs[dir] = there
+			}
+			if !there {
+				ids[p] = ""
+				return ""
+			}
+		}
+		id = files(p)
+		ids[p] = id
+		return id
+	}
+}
+
+// answer: an answer's text with the pictures and videos it names (see
+// mentions). A markdown image that is shown leaves the text: it would be
+// there twice.
+func (b *chatBuilder) answer(text string, named []string) ChatItem {
 	it := ChatItem{Kind: "assistant", Text: text}
-	for _, p := range mentions(text) {
+	for _, p := range named {
 		if len(it.Media) >= mediaPerItem {
 			break
 		}

@@ -89,10 +89,29 @@ func (s *server) machines(ctx context.Context) ([]hcMachine, error) {
 }
 
 // GET /api/machines: this Mac, then hc's machines ({"machines": [...]};
-// with "error" when hc couldn't list them).
+// with "error" when hc couldn't list them). With ?wait= it is held until
+// they change (follow.go).
 func (s *server) machinesHandler(w http.ResponseWriter, r *http.Request) {
+	if wait, ok := waitOf(r); ok {
+		s.held(w, r, wait, "machines", func() look {
+			return func(ctx context.Context, _ bool) (any, string, time.Duration, error) {
+				v := s.machineList(ctx)
+				version := sumOf(v)
+				v["version"] = version
+				return v, version, 3 * time.Second, nil
+			}
+		}, 0, func(val any) (answer, error) {
+			v := val.(map[string]any)
+			return answer{v["version"].(string), func() any { return v }}, nil
+		})
+		return
+	}
+	writeJSON(w, s.machineList(r.Context()))
+}
+
+func (s *server) machineList(ctx context.Context) map[string]any {
 	list := []machineView{thisMac()}
-	ms, err := s.machines(r.Context())
+	ms, err := s.machines(ctx)
 	for _, m := range ms {
 		list = append(list, m.view())
 	}
@@ -100,7 +119,7 @@ func (s *server) machinesHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		reply["error"] = err.Error()
 	}
-	writeJSON(w, reply)
+	return reply
 }
 
 // An ssh destination: user@host, host, an ssh config alias, [v6]; no

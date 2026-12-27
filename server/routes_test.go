@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -157,4 +160,82 @@ func TestWSKeepAlive(t *testing.T) {
 		}
 	}
 	c.Close(websocket.StatusNormalClosure, "")
+}
+
+// Tailscale down while another VPN has an address in its range: its CLI still
+// names the address this Mac had, which can't be listened on. It is asked less
+// and less, not every 5 s, and at once when this Mac's addresses change.
+func TestTailnetIP(t *testing.T) {
+	addrs, answer, asked := []string{"100.96.0.1"}, "100.122.0.1", 0
+	ip := &tailnetIP{addrs: func() []string { return addrs }, ask: func() string { asked++; return answer }}
+	now := time.Unix(1e9, 0)
+	run := func(d time.Duration) (last string) {
+		for end := now.Add(d); now.Before(end); now = now.Add(5 * time.Second) {
+			last = ip.now(now)
+		}
+		return last
+	}
+	if got := run(24 * time.Hour); got != "" || asked > 160 {
+		t.Errorf("a day down: %q, asked %d times", got, asked)
+	}
+	addrs, asked = []string{"100.96.0.1", "100.122.0.1"}, 0
+	if got := ip.now(now); got != "100.122.0.1" || asked != 1 {
+		t.Errorf("up: %q, asked %d", got, asked)
+	}
+	if got := run(24 * time.Hour); got != "100.122.0.1" || asked != 1 {
+		t.Errorf("a day up: %q, asked %d", got, asked)
+	}
+	addrs = nil
+	if got := ip.now(now); got != "" || asked != 1 {
+		t.Errorf("no such address at all: %q, asked %d", got, asked)
+	}
+}
+
+func TestTailnetListener(t *testing.T) {
+	ip, fail, tries := "100.122.0.1", true, 0
+	served := make(chan net.Listener, 4)
+	l := &tailnetListener{ip: func(time.Time) string { return ip }, serve: func(l net.Listener) { served <- l }, listen: func(string) (net.Listener, error) {
+		tries++
+		if fail {
+			return nil, errors.New("can't assign requested address")
+		}
+		return net.Listen("tcp", "127.0.0.1:0")
+	}}
+	var logged strings.Builder
+	logTo(t, &logged)
+	now := time.Unix(1e9, 0)
+	steps := func(d time.Duration) {
+		for end := now.Add(d); now.Before(end); now = now.Add(5 * time.Second) {
+			l.step(now)
+		}
+	}
+	steps(24 * time.Hour)
+	if tries > 160 || strings.Count(logged.String(), "\n") != 1 {
+		t.Errorf("a day of failures: %d tries, logged %q", tries, logged.String())
+	}
+	fail = false
+	steps(tailnetRetryMax + 10*time.Second)
+	if l.ln == nil || strings.Count(logged.String(), "\n") != 2 {
+		t.Fatalf("works again: %v, logged %q", l.ln, logged.String())
+	}
+	ln := <-served
+	ip = ""
+	l.step(now)
+	if _, err := ln.Accept(); !errors.Is(err, net.ErrClosed) || l.ln != nil {
+		t.Errorf("gone: still listening (%v)", err)
+	}
+	// Another address after a failure is tried at once.
+	ip, fail, tries = "100.122.0.2", true, 0
+	l.step(now)
+	ip, fail = "100.122.0.3", false
+	l.step(now)
+	if l.on != ip || tries != 2 {
+		t.Errorf("on %q after %d tries", l.on, tries)
+	}
+	l.ln.Close()
+}
+
+func logTo(t *testing.T, w *strings.Builder) {
+	log.SetOutput(w)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 }

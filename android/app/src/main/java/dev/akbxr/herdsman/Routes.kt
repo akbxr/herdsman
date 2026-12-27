@@ -18,7 +18,7 @@ import java.net.URL
  * Cloudflare tunnel), and the one in use. Requests go to [active]; when it
  * stops answering, [repick] tries them all and moves to the best that
  * answers. Earlier (faster) ones are tried again on a network change and
- * every minute ([recheck]), and the Mac's own list is learned from its ping.
+ * now and then ([recheck]), and the Mac's own list is learned from its ping.
  *
  * One per Mac (token) in the process, so the screens and the background
  * watcher agree on where the Mac is.
@@ -49,10 +49,14 @@ class Routes private constructor(initial: List<String>, val token: String) {
         best
     }
 
-    /** On a network change, and every minute: back to a faster route if one answers again. */
-    suspend fun recheck() {
-        if (all.indexOf(active) == 0) return
-        repick()
+    /**
+     * On a network change, and now and then: back to a faster route if one
+     * answers again. Only those are asked: the one in use says by itself when
+     * it fails, and on the fastest there is nothing to ask.
+     */
+    suspend fun recheck(): Unit = picking.withLock {
+        val faster = all.take(all.indexOf(active).coerceAtLeast(0))
+        if (faster.isNotEmpty()) probeAll(faster, token)?.let { active = it }
     }
 
     /** Use [route] from now on, if it is one of these (pairing found it answering). */

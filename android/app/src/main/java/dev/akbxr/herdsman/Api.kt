@@ -313,22 +313,54 @@ class Api(val routes: Routes) {
         withContext(Dispatchers.IO) {
             val c = open(path, if (body == null) "GET" else "POST", timeoutMs, base)
             try {
-                if (body != null) {
-                    c.doOutput = true
-                    c.setRequestProperty("Content-Type", "application/json")
-                    c.outputStream.use { it.write(body.toString().toByteArray()) }
-                }
-                val code = c.responseCode
-                val text = (if (code < 400) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
-                val json = runCatching { JSONObject(text) }.getOrElse { JSONObject().put("text", text) }
-                if (code == 401) throw ApiError("The token was not accepted. Pair again with the token herdsman prints.")
-                if (code >= 400) throw ApiError(json.optString("error", "The Mac answered $code."), json.optString("terminal").ifBlank { null })
-                json
+                c.exchange(body)
             } finally {
                 c.disconnect()
             }
         }
     }
+
+    /** Sends the request, with its [body], and reads the answer; blocks. */
+    private fun HttpURLConnection.exchange(body: JSONObject? = null): JSONObject {
+        if (body != null) {
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            outputStream.use { it.write(body.toString().toByteArray()) }
+        }
+        val code = responseCode
+        val text = (if (code < 400) inputStream else errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+        val json = runCatching { JSONObject(text) }.getOrElse { JSONObject().put("text", text) }
+        if (code == 401) throw ApiError("The token was not accepted. Pair again with the token herdsman prints.")
+        if (code >= 400) throw ApiError(json.optString("error", "The Mac answered $code."), json.optString("terminal").ifBlank { null })
+        return json
+    }
+
+    /**
+     * An answer the Mac may take its time for (Follow.kt): [json], null when
+     * nothing is new; [heard]: whether this Mac holds requests at all.
+     */
+    private class Waited(val json: JSONObject?, val heard: Heard)
+
+    /**
+     * Asks for what [path] names with the [version] this phone has: the Mac
+     * answers when it has another, or after [waitS] seconds. Leaving closes
+     * the connection. [timeoutMs]: for an answer that comes right away
+     * (nothing to wait for); a held one has well over the wait, so that only a
+     * connection that died meanwhile takes as long.
+     */
+    private suspend fun waiting(path: String, version: String, waitS: Int = HOLD_S, timeoutMs: Int = 10_000): Waited = anyRoute { base ->
+        val c = open(path + (if ('?' in path) "&" else "?") + "wait=$waitS&version=" + enc(version), "GET", heldMs(version, waitS, timeoutMs), base)
+        abortable(c) {
+            val json = c.exchange()
+            when {
+                json.optBoolean("unchanged") -> Waited(null, Heard.Nothing)
+                c.getHeaderField(WAITS) != null -> Waited(json, Heard.News)
+                else -> Waited(json, Heard.AtOnce)
+            }
+        }
+    }
+
+    private fun heldMs(version: String, waitS: Int, atOnceMs: Int) = if (version.isEmpty()) atOnceMs else maxOf((waitS + 10) * 1000, atOnceMs)
 
     suspend fun ping(): String = call("/api/ping").optString("host", "your Mac")
 
@@ -337,12 +369,21 @@ class Api(val routes: Routes) {
         routes.learn(Routes.fromPing(call("/api/ping")))
     }
 
-    suspend fun herd(): Herd = call("/api/state").let { withContext(Dispatchers.Default) { Herd.from(it) } }
+    /** What was asked for at a [version], and what that says of the next request. [value] null: as before. */
+    class Answer<T>(val value: T?, val version: String, val heard: Heard)
 
-    /** This Mac first, then the machines added in Herdr (MachinesSheet). */
-    suspend fun machines(): List<Machine> {
-        val a = call("/api/machines").optJSONArray("machines") ?: return emptyList()
-        return (0 until a.length()).map { Machine.from(a.getJSONObject(it)) }
+    private suspend fun <T> Waited.read(version: String, parse: (JSONObject) -> T): Answer<T> {
+        val o = json ?: return Answer(null, version, heard)
+        // Off the main thread: it can be a lot of JSON to walk.
+        return withContext(Dispatchers.Default) { Answer(parse(o), o.optString("version"), heard) }
+    }
+
+    /** The herd, once it isn't what it was at [version]. */
+    suspend fun herd(version: String): Answer<Herd> = waiting("/api/state", version).read(version, Herd::from)
+
+    /** This Mac first, then the machines added in Herdr (MachinesSheet), once they aren't what they were at [version]. */
+    suspend fun machines(version: String): Answer<List<Machine>> = waiting("/api/machines", version).read(version) { o ->
+        o.optJSONArray("machines")?.let { a -> (0 until a.length()).map { Machine.from(a.getJSONObject(it)) } }.orEmpty()
     }
 
     /** Adds a machine by its ssh address (user@host, or an ssh config alias); [name]: how Herdr calls it (empty: its own pick). */
@@ -375,14 +416,19 @@ class Api(val routes: Routes) {
 
     /**
      * The agent's conversation (Chat.kt): its last [limit] items, more as you
-     * scroll back. With the version of the last one, an unchanged
-     * conversation comes back without its items (same = true).
+     * scroll back. With the page this phone [had], the Mac sends what changed
+     * since (ChatSync.kt), once something did; [hold]: it may wait for that.
      */
-    suspend fun chat(terminal: String, version: String = "", limit: Int = CHAT_PAGE): ChatLog {
-        val q = "terminal=" + enc(terminal) + "&limit=$limit" + if (version.isNotEmpty()) "&version=" + enc(version) else ""
-        val o = call("/api/chat?$q", timeoutMs = 30_000)
-        // Off the main thread: a page of a long chat is a lot of JSON to walk.
-        return withContext(Dispatchers.Default) { ChatLog.from(o, limit) }
+    suspend fun chat(terminal: String, had: ChatPage?, limit: Int = CHAT_PAGE, hold: Boolean = true): Answer<ChatPage> {
+        val path = "/api/chat?terminal=" + enc(terminal) + "&limit=$limit"
+        val version = had?.version.orEmpty()
+        val a = waiting(path, version, if (hold) HOLD_S else 0, timeoutMs = 30_000)
+        val o = a.json ?: return Answer(null, version, a.heard)
+        withContext(Dispatchers.Default) { chatPage(had, o, limit) }?.let { return Answer(it, it.version, a.heard) }
+        // Not a change of the page this phone has: the whole of it.
+        val whole = waiting(path, "", 0, timeoutMs = 30_000).json ?: return Answer(null, "", a.heard)
+        val page = withContext(Dispatchers.Default) { chatPage(null, whole, limit) }
+        return Answer(page, page?.version.orEmpty(), a.heard)
     }
 
     /** A picture of the chat, scaled down on the Mac to fit [maxSide] pixels (ChatImages.kt). */
@@ -462,11 +508,8 @@ class Api(val routes: Routes) {
         call("/api/prompt?terminal=" + enc(terminal)).optJSONObject("prompt")?.let(Prompt::from)?.takeIf { it.options.size >= 2 }
 
     /** The git changes in the agent's folder (Changes.kt); files null when unchanged since version. */
-    suspend fun changes(terminal: String, version: String = ""): Changes {
-        val q = "terminal=" + enc(terminal) + if (version.isNotEmpty()) "&version=" + enc(version) else ""
-        val o = call("/api/changes?$q", timeoutMs = 20_000)
-        return withContext(Dispatchers.Default) { Changes.from(o) }
-    }
+    suspend fun changes(terminal: String, version: String = ""): Answer<Changes> =
+        waiting("/api/changes?terminal=" + enc(terminal), version, timeoutMs = 20_000).read(version, Changes::from)
 
     /**
      * Commits exactly [paths] in the agent's repository with [message]
@@ -599,12 +642,14 @@ class Api(val routes: Routes) {
 
     /**
      * Agents' status changes after [after] (null: just the cursor and what
-     * each terminal reports now). Waits up to [waitS] seconds for one.
+     * each terminal reports now). Waits up to [waitS] seconds for one: the
+     * most the Mac holds a request, and well under the 125 s Cloudflare's
+     * tunnel lets one stay silent. The timeout is a little above it.
      */
-    suspend fun events(after: Long?, waitS: Int = 25): AgentEvents = anyRoute { base -> withContext(Dispatchers.IO) {
+    suspend fun events(after: Long?, waitS: Int = 50): AgentEvents = anyRoute { base ->
         val q = if (after == null) "" else "?after=$after&wait=$waitS"
-        val c = open("/api/events$q", "GET", (waitS + 15) * 1000, base)
-        try {
+        val c = open("/api/events$q", "GET", if (after == null) 10_000 else (waitS + 10) * 1000, base)
+        abortable(c) {
             val ok = c.responseCode < 400
             val text = (if (ok) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
             val json = runCatching { JSONObject(text) }.getOrElse { JSONObject() }
@@ -612,10 +657,8 @@ class Api(val routes: Routes) {
             if (!ok) throw ApiError(json.optString("error", "The Mac answered ${c.responseCode}."))
             fun list(key: String) = json.optJSONArray(key)?.let { a -> (0 until a.length()).map { AgentEvent.from(a.getJSONObject(it)) } }
             AgentEvents(json.optLong("seq"), list("events").orEmpty(), json.optBoolean("reset"), list("current"))
-        } finally {
-            c.disconnect()
         }
-    } }
+    }
 
     // Herdr's own commands, as the Mac's keys and menus do them.
     private fun argvJson(argv: List<String>?) = argv?.let { JSONArray(it) }
@@ -698,17 +741,21 @@ class Api(val routes: Routes) {
         }
     }
 
-    suspend fun shot(maxSide: Int = 1600): Bitmap = anyRoute { base -> withContext(Dispatchers.IO) {
-        val c = open("/api/shot?max=$maxSide", "GET", 20_000, base)
-        try {
+    /** The picture of the Mac's window, once it isn't the one at [version]. */
+    suspend fun shot(version: String, maxSide: Int = 1600): Answer<Bitmap> = anyRoute { base ->
+        val c = open("/api/shot?max=$maxSide&wait=$HOLD_S&version=" + enc(version), "GET", heldMs(version, HOLD_S + 10, 20_000), base)
+        abortable(c) {
             if (c.responseCode == 401) throw ApiError("The token was not accepted.")
             if (c.responseCode >= 400) throw ApiError("The Mac could not take a picture of the window.")
-            c.inputStream.use { BitmapFactory.decodeStream(it) } ?: throw ApiError("The picture came back empty.")
-        } finally {
-            c.disconnect()
+            if (c.responseCode == 204) return@abortable Answer(null, version, Heard.Nothing)
+            val picture = c.inputStream.use { BitmapFactory.decodeStream(it) } ?: throw ApiError("The picture came back empty.")
+            Answer(picture, c.getHeaderField("X-Version").orEmpty(), if (c.getHeaderField(WAITS) != null) Heard.News else Heard.AtOnce)
         }
-    } }
+    }
 }
+
+/** On every answer of a Mac that holds requests (server/follow.go). */
+private const val WAITS = "Herdsman-Waits"
 
 /**
  * Everything needed to reach a Mac: from the QR code, or a traded code.

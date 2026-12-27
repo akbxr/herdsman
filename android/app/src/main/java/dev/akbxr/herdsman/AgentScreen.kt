@@ -115,6 +115,9 @@ data class Attachment(
     val ready get() = path != null
 }
 
+/** The chat as the Mac last sent it; what the screen shows may be ahead (an answer just given). */
+private class Synced { var page: ChatPage? = null }
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineScope, onBack: () -> Unit) {
@@ -140,6 +143,7 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
     val onScreen = rememberOnScreen()
     val rawLink by rememberLink()
     val link = rawLink.forRoutes(api.routes)
+    val network by rememberNetwork()
 
     // The chat: the agent's conversation, read from its transcript (Chat.kt).
     // It shows first for an agent; a shell (no transcript) shows its terminal.
@@ -147,9 +151,13 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
     var chatItems by remember(terminal) { mutableStateOf<List<ChatItem>>(emptyList()) }
     var chatTried by remember(terminal) { mutableStateOf(false) }
     var chatProblem by remember(terminal) { mutableStateOf<String?>(null) }
+    val synced = remember(terminal) { Synced() }
+    // The Mac holds requests and sends the menu of a waiting agent along; one from before is asked for it.
+    var macHolds by remember(terminal) { mutableStateOf(false) }
+    var prompt by remember(terminal) { mutableStateOf<Prompt?>(null) }
     var userMode by rememberSaveable(terminal) { mutableStateOf<String?>(null) }
     // How far back the chat reaches: more as you scroll up, all of it for a
-    // search. Every poll asks with it, so what was loaded stays.
+    // search. Every request asks with it, so what was loaded stays.
     var chatLimit by remember(terminal) { mutableIntStateOf(CHAT_PAGE) }
     val chatList = remember(terminal) { LazyListState() }
     var searchOpen by remember(terminal) { mutableStateOf(false) }
@@ -175,39 +183,44 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
         if (lastAgent != null && lastAgent != a) userMode = null
         lastAgent = a
     }
-    LaunchedEffect(terminal, onScreen, mode, chatLimit) {
-        if (!onScreen) return@LaunchedEffect
-        while (true) {
-            runCatching { api.chat(terminal, chat?.version.orEmpty(), chatLimit) }
-                .onSuccess { c ->
-                    // Another session (a new one, /clear, /resume): its own items, none of the last one's.
-                    if (chat != null && c.source != chat?.source) {
-                        chatItems = emptyList()
-                        if (chatLimit > CHAT_PAGE && !searchOpen) chatLimit = CHAT_PAGE
-                    }
-                    c.items?.let { chatItems = it }
-                    chat = c
-                    chatProblem = null
-                }
-                .onFailure { if (mode == "chat") chatProblem = it.advice(link) }
+    // On the chat, followed (Follow.kt): each tool call shows as it starts.
+    // Elsewhere it is only there to notice an agent starting, and what it
+    // does: asked once, and again when the herd says that changed.
+    val showsChat = mode == "chat"
+    val elsewhere = if (showsChat) null else agent?.app to agent?.state
+    WhileOnScreen(terminal, showsChat, elsewhere, chatLimit, api.base, network, link) {
+        follow(
+            every = { if (!showsChat) 3000 else if (chat?.status?.state == "working") 900 else 2000 },
+            onFailure = { chatTried = true; if (showsChat) chatProblem = it.advice(link) },
+        ) {
+            val a = api.chat(terminal, synced.page, chatLimit, hold = showsChat)
+            macHolds = a.heard != Heard.AtOnce
+            a.value?.let { p ->
+                // Another session (a new one, /clear, /resume): not as far back as the last one was read.
+                if (chat != null && p.log.source != chat?.source && chatLimit > CHAT_PAGE && !searchOpen) chatLimit = CHAT_PAGE
+                synced.page = p
+                chatItems = p.items
+                chat = p.log
+                if (macHolds) prompt = p.prompt
+            }
+            chatProblem = null
             chatTried = true
-            // On the chat, closer while it works: each tool call shows as it
-            // starts. Elsewhere, slowly: only to notice an agent starting.
-            delay(
-                when {
-                    mode != "chat" -> 3000
-                    chat?.status?.state == "working" -> 900
-                    else -> 2000
-                },
-            )
+            if (showsChat || !macHolds) a.heard else Heard.Enough
         }
+    }
+    // An answer sent takes the question away at once; if the Mac has no news a
+    // moment later, the agent still asks it.
+    suspend fun answered() {
+        chat = chat?.copy(status = null)
+        delay(2500)
+        synced.page?.let { chat = it.log; if (macHolds) prompt = it.prompt }
     }
 
     // Older messages: asked for (a larger limit) until a reply with that many comes.
     val chatHasOlder = chat?.start == false
     val chatLoadingOlder = chat != null && chat!!.limit < chatLimit
     // Back at the newest messages, not searching: after a while the chat
-    // goes back to its last page, so polls stay small.
+    // goes back to its last page, so answers stay small.
     val chatAtBottom by remember(chatList) {
         derivedStateOf {
             val last = chatList.layoutInfo.visibleItemsInfo.lastOrNull()
@@ -260,11 +273,12 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
     }
 
     // The menu a waiting agent shows: its real choices (Chat.kt, Answer.kt).
-    var prompt by remember(terminal) { mutableStateOf<Prompt?>(null) }
+    // It comes with the chat; a Mac from before is asked for it.
     val blockedSeq = chat?.status?.takeIf { it.state == "blocked" }?.seq
-    LaunchedEffect(terminal, blockedSeq, mode == "chat") {
+    WhileOnScreen(terminal, blockedSeq, showsChat, macHolds) {
+        if (macHolds) return@WhileOnScreen
         prompt = null
-        if (blockedSeq == null || mode != "chat") return@LaunchedEffect
+        if (blockedSeq == null || !showsChat) return@WhileOnScreen
         delay(400)  // the menu is drawn just after the status says so
         while (true) {
             runCatching { api.prompt(terminal) }.onSuccess { prompt = it }
@@ -276,17 +290,14 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
     var changes by remember(terminal) { mutableStateOf<Changes?>(null) }
     var changedFiles by remember(terminal) { mutableStateOf<List<ChangedFile>>(emptyList()) }
     var changesTick by remember(terminal) { mutableIntStateOf(0) }  // bumped: ask again now (after a commit or discard)
-    LaunchedEffect(terminal, onScreen, mode == "changes", changesTick) {
-        if (!onScreen || mode != "changes") return@LaunchedEffect
-        while (true) {
-            runCatching { api.changes(terminal, changes?.version.orEmpty()) }
-                .onSuccess { c ->
-                    // An unchanged reply carries only its version: keep what we have.
-                    if (c.files != null) { changedFiles = c.files; changes = c } else changes = changes?.copy(version = c.version) ?: c
-                    chatProblem = null
-                }
-                .onFailure { chatProblem = it.advice(link) }
-            delay(4000)
+    WhileOnScreen(terminal, mode == "changes", changesTick, api.base, network, link) {
+        if (mode != "changes") return@WhileOnScreen
+        follow(every = { 4000 }, onFailure = { chatProblem = it.advice(link) }) {
+            val a = api.changes(terminal, changes?.version.orEmpty())
+            // An unchanged reply carries only its version: keep what we have.
+            a.value?.let { c -> if (c.files != null) { changedFiles = c.files; changes = c } }
+            chatProblem = null
+            a.heard
         }
     }
 
@@ -598,15 +609,15 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
                     prompt = null
                     scope.launch {
                         runCatching { api.answer(terminal, st?.seq ?: 0, "option", option = option) }
-                            .onSuccess { chat = chat?.copy(status = null) }
-                            .onFailure { problem = it.advice() }
+                            .onSuccess { answered() }
+                            .onFailure { problem = it.advice(); if (macHolds) prompt = synced.page?.prompt }
                     }
                 },
                 onAnswer = { answer ->
                     val st = chat?.status
                     scope.launch {
                         runCatching { api.answer(terminal, st?.seq ?: 0, answer) }
-                            .onSuccess { chat = chat?.copy(status = null) }
+                            .onSuccess { answered() }
                             .onFailure { problem = it.advice() }
                     }
                 },

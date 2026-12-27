@@ -161,6 +161,7 @@ func (w *herdrWatch) once(ctx context.Context) error {
 						s.events.mu.Unlock()
 					}
 				}
+				s.events.nudge()
 			}
 		}
 		return nil
@@ -227,6 +228,7 @@ func (w *herdrWatch) add(ctx context.Context, ev AgentEvent, where string) {
 // (like hc's seed), later ones as events for what changed.
 func (w *herdrWatch) reconcile(ctx context.Context, snap herdrSnapshot) {
 	h := w.s.events
+	defer h.nudge() // panes and tabs came or went: the herd looks different
 	where := snap.where()
 	type st struct{ agent, status, title string }
 	now := map[string]st{}
@@ -242,8 +244,6 @@ func (w *herdrWatch) reconcile(ctx context.Context, snap herdrSnapshot) {
 				h.current[t] = AgentEvent{Terminal: t, State: state, App: a.agent, Title: a.title, Where: where[p], At: time.Now().UnixMilli()}
 			}
 		}
-		close(h.wake)
-		h.wake = make(chan struct{})
 		h.mu.Unlock()
 		w.where = where
 		w.seeded = true

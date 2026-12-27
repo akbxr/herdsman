@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -68,7 +69,9 @@ type chatResult struct {
 	Start   bool        `json:"start"`            // nothing older to come: the items begin the conversation (or the most read does)
 	Limit   int         `json:"limit"`            // the most items asked for
 	Current             // the model and thinking level it runs with now (models.go)
-	Work    *ChatWork   `json:"work,omitempty"` // its todo list and subagents (work.go)
+	Work    *ChatWork   `json:"work,omitempty"`   // its todo list and subagents (work.go)
+	Prompt  *prompt     `json:"prompt,omitempty"` // with ?wait=: the menu it shows while it waits for you (prompt.go)
+	Delta   *chatDelta  `json:"delta,omitempty"`  // with ?wait=: the items are only those that changed (chatdelta.go)
 }
 
 // The most read of a transcript on this Mac: back to where a rewind branched
@@ -94,6 +97,7 @@ type chatCacheEntry struct {
 	items []ChatItem
 	start bool
 	work  *ChatWork
+	keys  []itemKey // of the items (chatdelta.go)
 }
 
 var chatCache = struct {
@@ -138,65 +142,217 @@ func cachedChatOn(machine, path string, limit int, size int64, mtime time.Time) 
 	return c, true
 }
 
-// GET /api/chat?terminal=t12[&version=…][&limit=300]: the last limit items
-// of the conversation (120 by default) and whether they reach its start.
-// The phone asks for more as you scroll back, and keeps asking with that
-// limit; with the version of its last answer, an unchanged conversation
-// comes back without its items (same: true).
+// GET /api/chat?terminal=t12[&version=…][&limit=300][&wait=25]: the last
+// limit items of the conversation (120 by default) and whether they reach
+// its start. The phone asks for more as you scroll back, and keeps asking
+// with that limit; with the version of its last answer, an unchanged
+// conversation comes back without its items (same: true). With wait the
+// request is held while nothing at all is new (follow.go), and a changed
+// conversation comes as what changed in it (chatdelta.go).
 func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	t := r.URL.Query().Get("terminal")
 	if !validTerminal(t) {
 		writeErr(w, http.StatusBadRequest, errors.New("need terminal"))
 		return
 	}
-	limit := chatLimit(r)
-	fg, err := s.foreground(r, t)
+	limit, have := chatLimit(r), r.URL.Query().Get("version")
+	if wait, ok := waitOf(r); ok {
+		again := chatMediaEvery
+		if s.hostOf(t).remote() {
+			again = 0
+		}
+		s.held(w, r, wait, "chat:"+t, func() look { return s.lookAtChat(t) }, again, func(val any) (answer, error) {
+			return chatAnswer(r.Context(), val.(chatLook), limit, have, true)
+		})
+		return
+	}
+	val, _, _, err := s.lookAtChat(t)(r.Context(), true)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	h := s.hostOf(t)
-	agent, path := s.findTranscriptOn(r.Context(), h, fg)
-	res := chatResult{Agent: agent, Source: path, Items: []ChatItem{}, Limit: limit, Start: true}
-	if s.events != nil {
-		s.events.mu.Lock()
-		if cur, ok := s.events.current[t]; ok {
-			res.Status = &cur
-		}
-		s.events.mu.Unlock()
+	a, err := chatAnswer(r.Context(), val.(chatLook), limit, have, false)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
 	}
-	// The screen: the model and level tego and Claude Code show.
-	if agent == "tego" || agent == "claude" {
-		if screen, err := s.screenText(r.Context(), t); err == nil {
-			if h.remote() {
-				res.Current = screenCurrent(agent, screen) // its settings are on that machine
-			} else {
-				res.Current = s.current(agent, fg.Argv, screen, path)
+	writeJSONGzip(w, r, a.reply())
+}
+
+const (
+	chatEvery      = 250 * time.Millisecond // how often a followed transcript's size is looked at
+	chatFullEvery  = 2 * time.Second        // the terminal: what runs in it, and its screen
+	chatMediaEvery = 3 * time.Second        // whether the pictures shown are still those files
+
+	// Right after an agent changes its state its screen still follows (the
+	// menu it asks with), and a session it began opens its file.
+	chatSoon      = 1500 * time.Millisecond
+	chatSoonEvery = 400 * time.Millisecond
+)
+
+// chatLook: what a look at a terminal finds of its chat: whose transcript it
+// is and how big it is now, and what its screen says.
+type chatLook struct {
+	h           host
+	agent, path string
+	there       bool // the transcript could be looked at: size and mtime
+	size        int64
+	mtime       time.Time
+	status      *AgentEvent
+	current     Current
+	prompt      *prompt
+}
+
+func (l chatLook) version() string {
+	return fmt.Sprintf("%s %s %v %d %d ", l.agent, l.path, l.there, l.size, l.mtime.UnixNano()) + l.restSum(nil)
+}
+
+// restSum stands for everything in the answer but the conversation. A
+// status reported again as it was isn't new, unless it asks something of you:
+// your answer names the event (answer.go).
+func (l chatLook) restSum(work *ChatWork) string {
+	st := AgentEvent{}
+	if l.status != nil {
+		st = *l.status
+		st.At = 1
+		if st.State == "working" || st.State == "idle" {
+			st.Seq = 0
+		}
+	}
+	return sumOf([]any{st, l.current, l.prompt, work})
+}
+
+// lookAtChat looks at the transcript's size each time, and now and then at
+// the terminal: which transcript is its agent's (it changes with /clear), and
+// the model and menu on the screen.
+func (s *server) lookAtChat(t string) look {
+	l := chatLook{h: s.hostOf(t)}
+	var full, soon time.Time // when the terminal was last looked at; until when more often
+	return func(ctx context.Context, all bool) (any, string, time.Duration, error) {
+		now := time.Now()
+		var status *AgentEvent
+		if s.events != nil {
+			status = s.events.statusOf(t)
+		}
+		state := func(e *AgentEvent) string {
+			if e == nil {
+				return ""
+			}
+			return e.State
+		}
+		if !full.IsZero() && state(status) != state(l.status) {
+			all, soon = true, now.Add(chatSoon)
+		}
+		l.status = status
+		every := chatFullEvery
+		if now.Before(soon) {
+			every = chatSoonEvery
+		}
+		if all || now.Sub(full) >= every {
+			if err := s.lookAtTerminal(ctx, t, &l); err != nil {
+				return nil, "", chatFullEvery, err
+			}
+			full = time.Now()
+		}
+		l.there = false
+		if l.path != "" {
+			var err error
+			l.size, l.mtime, err = l.h.statFile(ctx, l.path)
+			l.there = err == nil
+		}
+		next := chatEvery
+		if l.h.remote() { // each look is a trip there
+			next = chatFullEvery
+			if state(status) == "working" {
+				next /= 2
 			}
 		}
+		return l, l.version(), next, nil
 	}
-	if path != "" {
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+}
+
+func (s *server) lookAtTerminal(ctx context.Context, t string, l *chatLook) error {
+	now, err := s.terminalNow(ctx, t)
+	if err != nil {
+		return err
+	}
+	l.agent, l.path = s.findTranscriptOn(ctx, l.h, now.fg)
+	l.current, l.prompt = Current{}, nil
+	// The screen: the model and level tego and Claude Code show, and the menu
+	// of an agent that waits.
+	blocked := l.status != nil && l.status.State == "blocked"
+	if l.agent != "tego" && l.agent != "claude" && !blocked {
+		return nil
+	}
+	screen, err := s.screenText(ctx, t)
+	if err != nil {
+		return nil
+	}
+	if l.h.remote() {
+		l.current = screenCurrent(l.agent, screen) // its settings are on that machine
+	} else {
+		l.current = s.current(l.agent, now.fg.Argv, screen, l.path)
+	}
+	if blocked {
+		l.prompt = parsePrompt(screen)
+	}
+	return nil
+}
+
+// chatAnswer: the answer to a request with that limit that has a version
+// (have) already. The version is in two parts, the conversation's and the
+// rest's: "<items>.<status, model, work, menu>". live: the request said wait.
+func chatAnswer(ctx context.Context, l chatLook, limit int, have string, live bool) (answer, error) {
+	res := chatResult{Agent: l.agent, Source: l.path, Items: []ChatItem{}, Limit: limit, Start: true, Status: l.status, Current: l.current}
+	var keys []itemKey
+	if l.there {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		size, mtime, err := h.statFile(ctx, path)
-		if err == nil {
-			res.Version = fmt.Sprintf("%d-%d-%d", size, mtime.UnixNano(), limit)
-			if c, ok := cachedChatOn(h.machine, path, limit, size, mtime); ok && r.URL.Query().Get("version") == res.Version {
-				writeJSON(w, map[string]any{"agent": agent, "source": path, "version": res.Version, "same": true,
-					"status": res.Status, "start": c.start, "limit": limit,
-					"model": res.Model, "modelLabel": res.ModelLabel, "thinking": res.Thinking, "work": c.work})
-				return
+		read, err := readChatOn(ctx, l.h, l.agent, l.path, l.size, l.mtime, limit)
+		if err != nil {
+			return answer{}, err
+		}
+		res.Items, res.Start, res.Work, keys = read.items, read.start, read.work, read.keys
+	}
+	if live {
+		res.Prompt = l.prompt
+	} else {
+		l.prompt = nil
+	}
+	page := pageSum(l.agent, l.path, limit, res.Start, keys)
+	version := page + "." + l.restSum(res.Work)
+	had, _, _ := strings.Cut(have, ".")
+	if live && had == page {
+		rememberPage(page, keys) // (this server may have started since)
+	}
+	if live || l.there { // without a transcript an older app expects no version
+		res.Version = version
+	}
+	return answer{version, func() any {
+		if had == page && res.Version != "" {
+			same := map[string]any{"agent": res.Agent, "source": res.Source, "version": version, "same": true,
+				"status": res.Status, "start": res.Start, "limit": limit,
+				"model": res.Model, "modelLabel": res.ModelLabel, "thinking": res.Thinking, "work": res.Work}
+			if res.Prompt != nil {
+				same["prompt"] = res.Prompt
 			}
-			var read chatRead
-			read, err = readChatOn(ctx, h, agent, path, size, mtime, limit)
-			res.Items, res.Start, res.Work = read.items, read.start, read.work
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, err)
-				return
+			return same
+		}
+		if live {
+			rememberPage(page, keys)
+			if before, ok := pageOf(had); ok {
+				if d := deltaOf(before, keys); d != nil {
+					d.Base = have
+					changed := make([]ChatItem, len(d.At))
+					for i, at := range d.At {
+						changed[i] = res.Items[at]
+					}
+					res.Delta, res.Items = d, changed
+				}
 			}
 		}
-	}
-	writeJSONGzip(w, r, res)
+		return res
+	}}, nil
 }
 
 // writeJSONGzip: a long history is hundreds of KB of JSON, a fifth of that
@@ -208,7 +364,7 @@ func writeJSONGzip(w http.ResponseWriter, r *http.Request, v any) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if len(b) < 8<<10 || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	if len(b) < 1<<10 || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 		w.Write(append(b, '\n'))
 		return
 	}
@@ -418,22 +574,35 @@ func pidTree(pid int) []int {
 	if pid <= 0 {
 		return nil
 	}
-	out, err := exec.Command("ps", "-A", "-o", "pid=,ppid=").Output()
-	if err != nil {
+	children := func(p int) []int { c, _ := childPids(p); return c }
+	if first, err := childPids(pid); err != nil {
+		m := psChildren()
+		children = func(p int) []int { return m[p] }
+	} else if len(first) == 0 {
 		return []int{pid}
-	}
-	children := map[int][]int{}
-	for _, l := range strings.Split(string(out), "\n") {
-		var p, pp int
-		if n, _ := fmt.Sscan(l, &p, &pp); n == 2 {
-			children[pp] = append(children[pp], p)
-		}
 	}
 	tree := []int{pid}
 	for i := 0; i < len(tree) && len(tree) < 64; i++ {
-		tree = append(tree, children[tree[i]]...)
+		tree = append(tree, children(tree[i])...)
 	}
 	return tree
+}
+
+// psChildren: every process's children, where the system can't be asked
+// directly.
+func psChildren() map[int][]int {
+	children := map[int][]int{}
+	out, _ := exec.Command("ps", "-A", "-o", "pid=,ppid=").Output()
+	for _, l := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(l); len(f) == 2 {
+			p, err := strconv.Atoi(f[0])
+			pp, err2 := strconv.Atoi(f[1])
+			if err == nil && err2 == nil {
+				children[pp] = append(children[pp], p)
+			}
+		}
+	}
+	return children
 }
 
 // lsofPath: macOS keeps lsof in /usr/sbin, which a LaunchAgent's PATH may
@@ -450,9 +619,22 @@ func openFile(pids []int, dir string) string {
 	if len(pids) == 0 {
 		return ""
 	}
-	list := make([]string, len(pids))
+	list, direct := make([]string, len(pids)), false
 	for i, p := range pids {
-		list[i] = fmt.Sprint(p)
+		list[i] = strconv.Itoa(p)
+		files, err := openFiles(p)
+		if err != nil {
+			continue // ended since, or the system can't be asked directly
+		}
+		direct = true
+		for _, f := range files {
+			if strings.HasPrefix(f, dir+"/") && strings.HasSuffix(f, ".jsonl") {
+				return f
+			}
+		}
+	}
+	if direct {
+		return ""
 	}
 	out, err := exec.Command(lsofPath(), "-a", "-p", strings.Join(list, ","), "-Fn").Output()
 	if err != nil && len(out) == 0 {
@@ -515,13 +697,14 @@ type chatRead struct {
 	items []ChatItem
 	start bool
 	work  *ChatWork
+	keys  []itemKey
 }
 
 // readChatOn: readChat of a transcript on a machine, of that size and mtime,
 // with the work it shows.
 func readChatOn(ctx context.Context, h host, agent, path string, size int64, mtime time.Time, limit int) (chatRead, error) {
 	if c, ok := cachedChatOn(h.machine, path, limit, size, mtime); ok {
-		return chatRead{c.items, c.start, c.work}, nil
+		return chatRead{c.items, c.start, c.work, c.keys}, nil
 	}
 	var items []ChatItem
 	var start bool
@@ -541,6 +724,7 @@ func readChatOn(ctx context.Context, h host, agent, path string, size int64, mti
 	if items == nil {
 		items = []ChatItem{} // a new session: an empty list, not null
 	}
+	keys := itemKeys(items)
 	chatCache.Lock()
 	for k, c := range chatCache.m { // older reads of this file are done with
 		if k.machine == h.machine && k.path == path && (c.size != size || !c.mtime.Equal(mtime)) {
@@ -550,14 +734,14 @@ func readChatOn(ctx context.Context, h host, agent, path string, size int64, mti
 	if len(chatCache.m) > 64 {
 		clear(chatCache.m)
 	}
-	chatCache.m[chatKey{h.machine, path, limit}] = chatCacheEntry{size, mtime, items, start, work}
+	chatCache.m[chatKey{h.machine, path, limit}] = chatCacheEntry{size, mtime, items, start, work, keys}
 	chatCache.Unlock()
-	return chatRead{items, start, work}, nil
+	return chatRead{items, start, work, keys}, nil
 }
 
 // readTree reads tego's and Claude Code's transcripts through a scan kept
 // per file: a grown file has only its new lines read. The scan reaches back
-// further (and is read again from there) while the branch in play goes on
+// further (only what is new there is read) while the branch in play goes on
 // before it (a rewind to an old point) or it holds fewer items than asked.
 func readTree(ctx context.Context, h host, agent, path string, size int64, limit int) ([]ChatItem, bool, *ChatWork, error) {
 	readMax := h.chatReadMax()
@@ -584,13 +768,14 @@ func readTree(ctx context.Context, h host, agent, path string, size int64, limit
 		if whole || capped || (!cut && len(items) >= limit) {
 			return items, len(items) <= limit && (whole || capped), sc.work, nil
 		}
-		// Twice as far back; for more items, as far as they should take at
-		// the bytes per item so far (one read for the whole conversation).
-		next := max(read*2, chatTail)
+		// Twice as far back (as asked, not as came: a picture's line can be
+		// longer than all after it); for more items, as far as they should take
+		// at the bytes per item so far (one read for the whole conversation).
+		next := max(2*(sc.to-sc.asked), chatTail)
 		if !cut && len(items) > 0 {
 			next = max(next, read/int64(len(items))*int64(limit)*5/4)
 		}
-		if err := sc.load(ctx, agent, path, sc.to-min(next, readMax)); err != nil {
+		if err := sc.back(ctx, path, sc.to-min(next, readMax)); err != nil {
 			return nil, false, nil, err
 		}
 	}
@@ -671,9 +856,14 @@ func readLinesOn(ctx context.Context, h host, path string, from int64) (lines []
 
 // readLinesAt: readLinesOn, with where each line starts in the file.
 func readLinesAt(ctx context.Context, h host, path string, from int64) (lines [][]byte, offs []int64, first, end int64, err error) {
+	return readLinesTo(ctx, h, path, from, math.MaxInt64)
+}
+
+// readLinesTo: readLinesAt, of what comes before the offset to.
+func readLinesTo(ctx context.Context, h host, path string, from, to int64) (lines [][]byte, offs []int64, first, end int64, err error) {
 	from = max(from, 0)
 	at := max(from-1, 0) // one byte before: is from the start of a line?
-	buf, size, err := h.readAll(ctx, path, at, math.MaxInt64)
+	buf, size, err := h.readAll(ctx, path, at, to-at)
 	if err != nil {
 		return nil, nil, 0, 0, err
 	}
@@ -756,6 +946,7 @@ type block struct {
 	media  []mediaBlock
 	file   string
 	places []string
+	named  []string // the pictures and videos an answer names; nil: not looked yet
 }
 
 type message struct {
@@ -853,7 +1044,8 @@ type treeScan struct {
 	asked    int64 // where the last load was asked to start (from: after a line cut there)
 	entries  map[string]*treeEntry
 	order    []*treeEntry
-	last     string
+	last     string    // the entry the conversation goes on from
+	lastSaid bool      // some line read says which (also that it is none: "")
 	work     *ChatWork // what the last build found (work.go)
 }
 
@@ -885,8 +1077,43 @@ func (sc *treeScan) load(ctx context.Context, agent, path string, from int64) er
 	fresh.addAt(lines, offs)
 	fresh.from, fresh.to = first, end
 	sc.loaded, sc.agent, sc.from, sc.to, sc.asked = true, agent, first, end, max(from, 0)
-	sc.entries, sc.order, sc.last, sc.work = fresh.entries, fresh.order, fresh.last, nil
+	sc.entries, sc.order, sc.last, sc.lastSaid, sc.work = fresh.entries, fresh.order, fresh.last, fresh.lastSaid, nil
 	sc.path, sc.cwd, sc.blobs, sc.aliases = path, fresh.cwd, fresh.blobs, fresh.aliases
+	return nil
+}
+
+// back reads further back: the lines from offset from (one cut there is
+// dropped) to where the scan starts. They go before the ones it has, which
+// aren't read again.
+func (sc *treeScan) back(ctx context.Context, path string, from int64) error {
+	lines, offs, first, end, err := readLinesTo(ctx, sc.host, path, from, sc.from)
+	if err != nil {
+		sc.loaded = false
+		return err
+	}
+	sc.asked = max(from, 0)
+	if end != sc.from {
+		return nil // inside one long line: no whole one more
+	}
+	if sc.host.remote() {
+		images.prefetch(ctx, sc.host, lines)
+	}
+	older := newTreeScan(sc.agent)
+	older.path = path
+	older.addAt(lines, offs)
+	for _, te := range sc.order {
+		older.put(te)
+	}
+	if sc.lastSaid {
+		older.last = sc.last
+	}
+	if sc.cwd != "" {
+		older.cwd = sc.cwd
+	}
+	maps.Copy(older.blobs, sc.blobs)
+	maps.Copy(older.aliases, sc.aliases)
+	sc.from, sc.entries, sc.order, sc.last, sc.lastSaid, sc.work = first, older.entries, older.order, older.last, older.lastSaid || sc.lastSaid, nil
+	sc.cwd, sc.blobs, sc.aliases = older.cwd, older.blobs, older.aliases
 	return nil
 }
 
@@ -991,7 +1218,7 @@ func (sc *treeScan) addAt(lines [][]byte, offs []int64) {
 			case "compaction":
 				te.note = "Earlier messages were summarised to free context."
 			case "leaf":
-				sc.last = e.ID
+				sc.last, sc.lastSaid = e.ID, true
 				continue
 			default:
 				continue
@@ -1004,19 +1231,23 @@ func (sc *treeScan) addAt(lines [][]byte, offs []int64) {
 				te.parent = *e.Parent
 			}
 		}
-		if old, ok := sc.entries[te.id]; ok { // written again: same place
-			te.at = old.at
-			*old = *te
-			te = old
-		} else {
-			te.at = len(sc.order)
-			sc.entries[te.id] = te
-			sc.order = append(sc.order, te)
-		}
+		sc.put(te)
 		if te.msg != nil || te.note != "" {
-			sc.last = te.id
+			sc.last, sc.lastSaid = te.id, true
 		}
 	}
+}
+
+// put adds an entry after the ones there are.
+func (sc *treeScan) put(te *treeEntry) {
+	if old, ok := sc.entries[te.id]; ok { // written again: same place
+		te.at = old.at
+		*old = *te
+		return
+	}
+	te.at = len(sc.order)
+	sc.entries[te.id] = te
+	sc.order = append(sc.order, te)
 }
 
 // build: the items of the branch in play, as far back as was read.
@@ -1055,6 +1286,7 @@ func (sc *treeScan) build() (items []ChatItem, cut bool) {
 	if sc.files != nil {
 		b.files = sc.files
 	}
+	b.files = lookOnce(b.files, !sc.host.remote())
 	for _, e := range order { // the file's order: a parent before its children
 		if !on[e.id] {
 			continue
@@ -1216,7 +1448,8 @@ func (b *chatBuilder) message(role string, blocks []block) {
 		}
 	}
 	frames := false // the blocks that follow are such frames
-	for _, bl := range blocks {
+	for i := range blocks {
+		bl := &blocks[i]
 		switch bl.Type {
 		case "text":
 			t := strings.TrimSpace(bl.Text)
@@ -1243,7 +1476,10 @@ func (b *chatBuilder) message(role string, blocks []block) {
 				}
 				userText = append(userText, t)
 			} else {
-				b.add(b.answer(t))
+				if bl.named == nil { // searched once: a chat is built again each time it grows
+					bl.named = append([]string{}, mentions(t)...)
+				}
+				b.add(b.answer(t, bl.named))
 			}
 		case "image", "video", "media_ref":
 			if role != "user" || frames || len(bl.media) == 0 {
@@ -1429,7 +1665,7 @@ func codexBuilder(lines [][]byte, files func(string) string) *chatBuilder {
 				kind = "user"
 			}
 			if text := strings.Join(parts, "\n\n"); kind == "assistant" {
-				b.add(b.answer(text))
+				b.add(b.answer(text, mentions(text)))
 			} else {
 				b.add(ChatItem{Kind: kind, Text: text})
 			}

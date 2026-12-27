@@ -55,11 +55,15 @@ func (k *keepAwake) run(ctx context.Context) {
 			k.until = now.Add(k.linger)
 		}
 		k.set(busy || now.Before(k.until))
+		var over <-chan time.Time // for the linger to run out; else only an event matters
+		if !busy && now.Before(k.until) {
+			over = time.After(k.until.Sub(now) + time.Millisecond)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-wake:
-		case <-time.After(30 * time.Second): // for the linger to run out
+		case <-over:
 		}
 	}
 }

@@ -76,33 +76,37 @@ private fun App(link: String?, onLinkUsed: () -> Unit, openFromNotification: Str
     }
     var notify by remember { mutableStateOf(pairing.notify) }
 
-    // The herd, refreshed every two seconds while paired.
+    // The herd, followed while on screen (Follow.kt): it changes here a moment after the Mac's does.
     var herd by remember { mutableStateOf<Herd?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
-    val onScreen = rememberOnScreen()
     // A network change (Tailscale back on, Wi-Fi back) asks again at once.
     val rawNet by rememberLink()
     val net = rawNet.forRoutes(api?.routes)  // "Tailscale is off" only when nothing else reaches the Mac
+    val network by rememberNetwork()
     var herdTick by remember { mutableStateOf(0) }  // bumped: ask again now (a machine added or removed)
-    // The ways to the Mac: back to a faster one when it answers again (a
-    // network change, or every minute), and the Mac's list learned.
-    LaunchedEffect(api, onScreen, rawNet) {
-        val a = api ?: return@LaunchedEffect
-        if (!onScreen) return@LaunchedEffect
+    // The ways to the Mac: its list learned, and back to a faster one when it
+    // answers again. A network change is when that happens; without one it is
+    // looked for less and less often, and on the fastest not at all.
+    WhileOnScreen(api, rawNet, network) {
+        val a = api ?: return@WhileOnScreen
+        runCatching { a.routes.recheck() }
+        runCatching { a.pingAndLearn() }
+        var pause = 60_000L
         while (true) {
+            delay(pause)
             runCatching { a.routes.recheck() }
-            runCatching { a.pingAndLearn() }
-            delay(60_000)
+            pause = (pause * 2).coerceAtMost(480_000)
         }
     }
-    LaunchedEffect(api, onScreen, rawNet, herdTick) {
-        val a = api ?: return@LaunchedEffect
-        if (!onScreen) return@LaunchedEffect
-        while (true) {
-            runCatching { a.herd() }
-                .onSuccess { herd = it; problem = null }
-                .onFailure { problem = it.advice(net) }
-            delay(2000)
+    WhileOnScreen(api, rawNet, network, api?.base, herdTick) {
+        val a = api ?: return@WhileOnScreen
+        var version = ""
+        follow(every = { 2000 }, onFailure = { problem = it.advice(net) }) {
+            val h = a.herd(version)
+            version = h.version
+            h.value?.let { herd = it.keeping(herd) }
+            problem = null
+            h.heard
         }
     }
     val problemAction = ("Open Tailscale" to { Net.openTailscale(context); Unit })

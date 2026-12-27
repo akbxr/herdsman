@@ -284,6 +284,10 @@ func frameArgs(img *chatImage, t *frameTimes, n, count int, ahead bool) []string
 	default:
 		vf = append(vf, "scale=out_range=pc", "format=yuvj420p")
 	}
+	// The pictures' own times don't matter any more, only their order: a second
+	// apart, so that two close ones of an uneven video aren't rounded to one
+	// time, which the encoder refuses.
+	vf = append(vf, "settb=1/1000", "setpts=N*1000")
 	return append(args, "-i", img.path, "-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", strconv.Itoa(count), "-fps_mode", "passthrough",
 		"-vf", strings.Join(vf, ","), "-c:v", "mjpeg", "-q:v", "3", "-flush_packets", "1", "-f", "mpjpeg", "-")
 }

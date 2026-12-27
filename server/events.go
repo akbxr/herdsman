@@ -6,7 +6,7 @@ package main
 // notification says what tego or Claude Code actually asked.
 //
 //   GET /api/events             → {seq, current: [...]}   right away
-//   GET /api/events?after=41    → {seq, events: [...]}    waits up to 25 s
+//   GET /api/events?after=41    → {seq, events: [...]}    waits up to 25 s (?wait=, at most 50)
 //                                 {seq, reset: true, current: [...]}  when 41
 //                                 is too old (the phone was away for long)
 
@@ -55,16 +55,30 @@ func newEventHub(hc string) *eventHub {
 // run keeps one `hc events` going for the life of the server.
 func (h *eventHub) run(ctx context.Context) {
 	h.seed(ctx)
+	wait, logged := eventsRetryMin, ""
 	for ctx.Err() == nil {
+		began := time.Now()
 		if err := h.stream(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("events: %v; again in 3s", err)
+			if time.Since(began) > time.Minute {
+				wait, logged = eventsRetryMin, "" // it did work
+			}
+			if msg := err.Error(); msg != logged {
+				log.Printf("events: %v; trying again", err)
+				logged = msg
+			}
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(3 * time.Second):
+		case <-time.After(wait):
 		}
+		wait = min(2*wait, eventsRetryMax) // hc isn't here, or keeps failing
 	}
 }
+
+const (
+	eventsRetryMin = 3 * time.Second
+	eventsRetryMax = time.Minute
+)
 
 // seed fills in what each live terminal reports now, without events.
 func (h *eventHub) seed(ctx context.Context) {
@@ -91,12 +105,34 @@ func (h *eventHub) seed(ctx context.Context) {
 		h.current[t.Address] = AgentEvent{Terminal: t.Address, State: st.State, Kind: st.Kind, Msg: st.Msg, App: st.App, Title: st.Title, Where: where, At: time.Now().UnixMilli()}
 		h.mu.Unlock()
 	}
-	// Followers of the current states (keeping the Mac awake) look again.
-	// Long polls wake too and find no new events: they wait again.
+	h.nudge()
+}
+
+// nudge wakes whoever follows the hub without an event: the current states
+// were read, or herdr's panes and tabs changed. Long polls of the events find
+// no new ones and wait again.
+func (h *eventHub) nudge() {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	close(h.wake)
 	h.wake = make(chan struct{})
-	h.mu.Unlock()
+}
+
+// woke is closed at the next event or nudge.
+func (h *eventHub) woke() <-chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.wake
+}
+
+// statusOf: what a terminal's program reports now; nil when nothing.
+func (h *eventHub) statusOf(terminal string) *AgentEvent {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if cur, ok := h.current[terminal]; ok {
+		return &cur
+	}
+	return nil
 }
 
 type status7501 struct {
@@ -240,8 +276,8 @@ func (s *server) eventsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wait := 25 * time.Second
-	if n, err := strconv.Atoi(q.Get("wait")); err == nil && n >= 0 && n <= 50 {
-		wait = time.Duration(n) * time.Second
+	if d, ok := waitOf(r); ok {
+		wait = d
 	}
 	deadline := time.After(wait)
 	for {

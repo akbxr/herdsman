@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -56,45 +57,107 @@ func (p listenPlan) serve(srv *http.Server) error {
 
 // followTailscale keeps a listener on the Tailscale address while there is one.
 func followTailscale(srv *http.Server) {
-	var (
-		ip   string
-		ln   net.Listener
-		seen string // the CGNAT address last seen: the CLI is asked only when it changes
-	)
-	for {
-		now := cgnatIP()
-		if now != seen || (ln == nil && now != "") {
-			seen = now
-			next := ""
-			if now != "" {
-				next = tailscaleIP()
-			}
-			if next != ip {
-				if ln != nil {
-					ln.Close()
-					ln = nil
-					log.Printf("stopped listening on %s (Tailscale went away)", ip)
-				}
-				ip = next
-				if ip != "" {
-					l, err := net.Listen("tcp", net.JoinHostPort(ip, port))
-					if err != nil {
-						log.Printf("listen on Tailscale %s: %v", ip, err)
-						ip = "" // try again next round
-					} else {
-						ln = l
-						log.Printf("listening on %s:%s (Tailscale)", ip, port)
-						go func() {
-							if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-								log.Printf("serve on Tailscale: %v", err)
-							}
-						}()
-					}
-				}
-			}
+	t := &tailnetListener{ip: tailscale.now, listen: func(ip string) (net.Listener, error) {
+		return net.Listen("tcp", net.JoinHostPort(ip, port))
+	}, serve: func(l net.Listener) {
+		if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			log.Printf("serve on Tailscale: %v", err)
 		}
-		time.Sleep(5 * time.Second)
+	}}
+	for {
+		t.step(time.Now())
+		time.Sleep(5 * time.Second) // (this Mac's addresses are read: microseconds)
 	}
+}
+
+// How long after a failure it is tried again, at first and at most: twice as
+// long each time.
+const (
+	tailnetRetryMin = 5 * time.Second
+	tailnetRetryMax = 10 * time.Minute
+)
+
+type tailnetListener struct {
+	ip     func(time.Time) string // the address now, "" while there is none
+	listen func(ip string) (net.Listener, error)
+	serve  func(net.Listener)
+
+	on     string // the address listened on
+	ln     net.Listener
+	failed string // the address that couldn't be listened on, until it can
+	again  time.Time
+	pause  time.Duration
+}
+
+func (t *tailnetListener) step(now time.Time) {
+	ip := t.ip(now)
+	if t.ln != nil && ip != t.on {
+		t.ln.Close()
+		log.Printf("stopped listening on %s (Tailscale went away)", t.on)
+		t.ln, t.on = nil, ""
+	}
+	if ip != t.failed {
+		t.failed = ""
+	}
+	if ip == "" || t.ln != nil || (t.failed != "" && now.Before(t.again)) {
+		return
+	}
+	l, err := t.listen(ip)
+	if err != nil {
+		if t.failed == "" { // said once, not at every try
+			log.Printf("listen on Tailscale %s: %v; trying again, less and less often", ip, err)
+			t.failed, t.pause = ip, tailnetRetryMin
+		} else {
+			t.pause = min(2*t.pause, tailnetRetryMax)
+		}
+		t.again = now.Add(t.pause)
+		return
+	}
+	t.failed, t.on, t.ln = "", ip, l
+	log.Printf("listening on %s:%s (Tailscale)", ip, port)
+	go t.serve(l)
+}
+
+// tailnetIP is this Mac's Tailscale address. The CLI knows it but takes a
+// process to ask, so it is asked when this Mac's addresses in Tailscale's
+// range change; while it names none (another VPN has that range, or Tailscale
+// is just starting) again after a pause that grows.
+type tailnetIP struct {
+	addrs func() []string // this Mac's addresses in 100.64.0.0/10
+	ask   func() string   // the CLI's answer
+
+	mu    sync.Mutex
+	asked bool
+	set   string // the addresses when it was asked
+	ip    string
+	again time.Time
+	pause time.Duration
+}
+
+var tailscale = &tailnetIP{addrs: cgnatIPs, ask: tailscaleIP}
+
+func (t *tailnetIP) now(now time.Time) string {
+	set := t.addrs()
+	key := strings.Join(set, " ")
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch {
+	case !t.asked || key != t.set:
+		t.pause = tailnetRetryMin
+	case t.ip != "" || now.Before(t.again):
+		return t.ip
+	default:
+		t.pause = min(2*t.pause, tailnetRetryMax)
+	}
+	t.asked, t.set, t.ip, t.again = true, key, "", now.Add(t.pause)
+	if len(set) > 0 {
+		// Down, the CLI still names the address this Mac had: only one that is
+		// on an interface now can be listened on, or reached.
+		if ip := t.ask(); slices.Contains(set, ip) {
+			t.ip = ip
+		}
+	}
+	return t.ip
 }
 
 // lanIPs returns this Mac's private IPv4 addresses on the local network
@@ -162,27 +225,7 @@ func hostPort(addr string) string {
 
 // localRoutes is where this process's server is reachable, as configured.
 func localRoutes(fixed string, lan bool) routeSource {
-	return routeSource{fixed: fixed, lan: lan, tailscale: cachedTailscaleIP, lanIPs: lanIPs, tunnel: tunnelHostname}
-}
-
-// cachedTailscaleIP asks the tailscale CLI at most every 10 s (/api/ping
-// reports routes, and phones ping often).
-var (
-	tsMu   sync.Mutex
-	tsIP   string
-	tsWhen time.Time
-)
-
-func cachedTailscaleIP() string {
-	tsMu.Lock()
-	defer tsMu.Unlock()
-	if time.Since(tsWhen) > 10*time.Second {
-		tsIP, tsWhen = "", time.Now()
-		if cgnatIP() != "" {
-			tsIP = tailscaleIP()
-		}
-	}
-	return tsIP
+	return routeSource{fixed: fixed, lan: lan, tailscale: func() string { return tailscale.now(time.Now()) }, lanIPs: lanIPs, tunnel: tunnelHostname}
 }
 
 // preferredForOldApps is the one address an app from before routes reads
