@@ -37,6 +37,7 @@ const (
 	playKeep     = 5 * time.Minute  // and then what it made goes
 	playMost     = 2                // videos kept at once
 	playWait     = 25 * time.Second
+	playTurn     = 5 * time.Second // how long a run somebody waits for is left to it
 )
 
 var ffmpegBin = sync.OnceValue(func() string { return brewTool("ffmpeg") })
@@ -62,6 +63,7 @@ type playback struct {
 	dir string
 
 	mu     sync.Mutex
+	waits  map[int]int // the pieces asked for now, by how many requests
 	run    *playRun
 	soft   bool // the video chip can't read this one: decoded by the CPU
 	last   time.Time
@@ -71,6 +73,7 @@ type playback struct {
 type playRun struct {
 	from   int // its first piece
 	next   int // the first it hasn't made yet
+	began  time.Time
 	cancel context.CancelFunc
 	done   chan struct{}
 	err    error // once done
@@ -189,6 +192,8 @@ func isFile(p string) bool { _, err := os.Stat(p); return err == nil }
 func (p *playback) piece(ctx context.Context, n int) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, playWait)
 	defer cancel()
+	p.waiting(n, 1)
+	defer p.waiting(n, -1)
 	for {
 		ok, err := p.want(n)
 		if err != nil {
@@ -225,12 +230,14 @@ func (p *playback) want(n int) (bool, error) {
 		return true, nil
 	}
 	if r := p.run; r != nil {
-		for isFile(p.file(r.next)) {
+		for p.madeBy(r, r.next) {
 			r.next++
 		}
 		switch {
-		case !ended && n >= r.from && n <= r.next+playAhead:
+		case !ended && r.makes(n):
 			return false, nil // it comes
+		case !ended && time.Since(r.began) < playTurn && p.waitedFor(r):
+			return false, nil // another place is watched too: in turn, or neither gets anything
 		case ended && r.err != nil && r.next == r.from: // it made nothing
 			if p.soft {
 				return false, fmt.Errorf("ffmpeg can't convert it: %w", r.err)
@@ -244,24 +251,54 @@ func (p *playback) want(n int) (bool, error) {
 	return false, p.start(n)
 }
 
+// waiting counts the requests for piece n.
+func (p *playback) waiting(n, by int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.waits == nil {
+		p.waits = map[int]int{}
+	}
+	if p.waits[n] += by; p.waits[n] <= 0 {
+		delete(p.waits, n)
+	}
+}
+
+// makes: whether piece n comes soon from a run.
+func (r *playRun) makes(n int) bool { return n >= r.from && n <= r.next+playAhead }
+
+// madeBy: whether a run made piece n (one an earlier run left there doesn't
+// say how far this one is).
+func (p *playback) madeBy(r *playRun, n int) bool {
+	fi, err := os.Stat(p.file(n))
+	return err == nil && !fi.ModTime().Before(r.began)
+}
+
+// waitedFor: whether a request waits for a piece the run is about to make. A
+// place seeked away from isn't: its request has ended. p.mu held.
+func (p *playback) waitedFor(r *playRun) bool {
+	for n := range p.waits {
+		if r.makes(n) && !isFile(p.file(n)) {
+			return true
+		}
+	}
+	return false
+}
+
 // start converts from piece n on. p.mu held.
 func (p *playback) start(n int) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	args := playArgs(p.img, p.dir, n, p.soft)
-	bin := ffmpegBin()
-	// Below what the Mac is used for (but not "background": the video chip
-	// then hardly gets to it).
-	if tp := "/usr/sbin/taskpolicy"; isFile(tp) {
-		bin, args = tp, append([]string{"-c", "utility", bin}, args...)
-	}
-	cmd := exec.CommandContext(ctx, bin, args...)
+	// At the usual priority: it needs little, but it needs it now. Set lower
+	// ("utility"), it began up to 17 s late on a Mac busy rendering.
+	cmd := exec.CommandContext(ctx, ffmpegBin(), args...)
 	var said bytes.Buffer
 	cmd.Stderr = &said
+	began := time.Now()
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return err
 	}
-	r := &playRun{from: n, next: n, cancel: cancel, done: make(chan struct{})}
+	r := &playRun{from: n, next: n, began: began, cancel: cancel, done: make(chan struct{})}
 	p.run = r
 	go func() {
 		err := cmd.Wait()

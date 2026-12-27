@@ -96,6 +96,29 @@ func TestPlay(t *testing.T) {
 			t.Errorf("%s: %d", q, rec.Code)
 		}
 	}
+	// Watched at two places at once, both go on (they used to stop each
+	// other's conversion for ever). From a clean start, so that none is there.
+	playing.mu.Lock()
+	playing.byID[id].close()
+	delete(playing.byID, id)
+	playing.mu.Unlock()
+	both := make(chan string, 2)
+	for _, from := range []int{0, 9} {
+		go func() {
+			for n := from; n < from+4; n++ {
+				if rec := get(s.playPiece, "id="+id+"&n="+strconv.Itoa(n)); rec.Code != 200 {
+					both <- "piece " + strconv.Itoa(n) + ": " + rec.Body.String()
+					return
+				}
+			}
+			both <- ""
+		}()
+	}
+	for range 2 {
+		if bad := <-both; bad != "" {
+			t.Error(bad)
+		}
+	}
 	// Closed: its ffmpeg and its pieces are gone.
 	playing.mu.Lock()
 	p := playing.byID[id]
