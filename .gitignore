@@ -7,3 +7,4 @@ android/local.properties
 android/.idea/
 *.iml
 server/herdsman
+server/server
