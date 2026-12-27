@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.5.0](https://github.com/akbxr/herdsman/compare/v0.4.0...v0.5.0) (2026-12-27)
+
+
+### Features
+
+* **android:** show the result's picture in the finished notification ([19d8d74](https://github.com/akbxr/herdsman/commit/19d8d749490ca9bebbc69940487218ba16589ac0))
+* group the herd's agents and shells apart ([6589a2d](https://github.com/akbxr/herdsman/commit/6589a2d79c94537de444a09c342f8a5fbca55ed8))
+* play videos slowly, step through frames, and mark them up ([49ee3e5](https://github.com/akbxr/herdsman/commit/49ee3e5a40d4bef19d05a71aeb6e6d7d958d8b43))
+* reach the Mac through a Cloudflare tunnel, and every route it has ([d012244](https://github.com/akbxr/herdsman/commit/d012244fa9421ec12b9cf374c404a9266ce49e9c))
+* show the agent's todo list, subagents and background tasks ([a09dfda](https://github.com/akbxr/herdsman/commit/a09dfda46dd0794e99c7c58f971ef1e89697ac32))
+* show the agents' pictures and videos in a calmer app ([14bfa1d](https://github.com/akbxr/herdsman/commit/14bfa1dfc4f18ddb37f89de26df04cdb9a524e1e))
+
+
+### Bug Fixes
+
+* hide the todo bar once all the work is done ([5032bad](https://github.com/akbxr/herdsman/commit/5032bad18c06bd89be6ebd7784f090d10f56aaab))
+* start heavy videos quickly on a busy Mac ([620ea05](https://github.com/akbxr/herdsman/commit/620ea05c6c494f61dcc8eb518eeead4b190c8491))
+
+
+### Performance Improvements
+
+* **android:** draw only when something moves ([f514c1f](https://github.com/akbxr/herdsman/commit/f514c1f3729b9b6ee943ae95f66c4800c0efe08b))
+* wait for changes instead of asking again and again ([3cf775f](https://github.com/akbxr/herdsman/commit/3cf775f684ce7136df7542cf8be547239843fa6e))
+
 ## [0.4.0](https://github.com/akbxr/herdsman/compare/v0.3.1...v0.4.0) (2026-11-04)
 
 
