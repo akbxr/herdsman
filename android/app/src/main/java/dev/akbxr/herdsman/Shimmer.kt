@@ -1,12 +1,6 @@
 package dev.akbxr.herdsman
 
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,16 +14,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.runtime.State
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
@@ -45,42 +37,28 @@ import kotlin.math.sin
  * happening (an agent thinking, a command running) and for what is still on
  * its way (a skeleton while the chat or the changes load).
  *
- * Off in snapshots (LocalShimmer false): a frame of a moving band is noise.
+ * It moves on the one beat all such things share (Beat.kt): it passes, then
+ * rests. LocalShimmer false: nothing moves (the app isn't on screen, Android
+ * saves battery or has animations off, and in snapshots: a frame of a moving
+ * band is noise).
  */
 val LocalShimmer = compositionLocalOf { true }
 
-private const val BAND = 360f   // px: the light band's width
-private const val SWEEP_MS = 2400
-private const val PULSE_MS = 1800
+private const val BAND = 200f   // px: from the light's middle to where it ends, at least
 
-/**
- * Where the band is, as a State read only while drawing: the band moves on
- * every frame without recomposing (or relaying out) what it lights. Null when
- * the shimmer is off.
- */
-@Composable
-private fun sweep(): State<Float>? {
-    if (!LocalShimmer.current) return null
-    val t = rememberInfiniteTransition(label = "shimmer")
-    return t.animateFloat(
-        initialValue = -BAND,
-        targetValue = 1400f,
-        animationSpec = infiniteRepeatable(tween(SWEEP_MS, easing = LinearEasing), RepeatMode.Restart),
-        label = "sweep",
-    )
-}
+/** Half the light's width over something [w] px wide: wide enough to be soft in the few pictures a beat has. */
+private fun half(w: Float) = maxOf(BAND, w * 0.45f)
 
-private fun band(x: Float, base: Color, light: Color) = Brush.linearGradient(
-    colors = listOf(base, base, light, base, base),
-    start = Offset(x - BAND, 0f),
-    end = Offset(x + BAND, 0f),
-)
+/** Where the light's middle is on something [w] px wide when the beat is at [p]: from off its left to off its right. */
+private fun middle(p: Float, w: Float) = half(w).let { it * (2 * p - 1) + w * p }
+
+private fun band(x: Float, half: Float, base: Color, light: Color) = Brush.horizontalGradient(listOf(base, light, base), startX = x - half, endX = x + half)
 
 /** A background whose light band moves: base color with a brighter band over it. */
 @Composable
 fun Modifier.shimmerBackground(base: Color, light: Color): Modifier {
-    val x = sweep() ?: return this.background(base)
-    return this.drawBehind { drawRect(band(x.value, base, light)) }
+    val beat = rememberBeat() ?: return this.background(base)
+    return this.drawBehind { drawRect(band(middle(beat.floatValue, size.width), half(size.width), base, light)) }
 }
 
 /** Text with the band moving through it ("Thinking…", "Running go test…"). */
@@ -93,68 +71,57 @@ fun ShimmerText(
     light: Color = Color.White,
     maxLines: Int = 1,
 ) {
-    val x = sweep()
-    Text(
-        text,
-        style = style,
-        color = base,
-        maxLines = maxLines,
-        overflow = TextOverflow.Ellipsis,
-        // The band painted over the glyphs only (SrcAtop on an offscreen layer),
-        // in the draw phase: the text is laid out once, not on every frame.
-        modifier = if (x == null) modifier else modifier
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawWithContent {
-                drawContent()
-                drawRect(band(x.value, Color.Transparent, light), blendMode = BlendMode.SrcAtop)
-            },
-    )
+    val beat = rememberBeat()
+    // The band is painted over the glyphs only: SrcAtop, on an offscreen layer.
+    Box(if (beat == null) modifier else modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }, propagateMinConstraints = true) {
+        Text(text, style = style, color = base, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+        // A layer that only slides: what it holds and the text are drawn once.
+        // (A band drawn anew each time has all of the screen recorded again.)
+        if (beat != null) Box(
+            Modifier
+                .matchParentSize()
+                .graphicsLayer {
+                    translationX = middle(beat.floatValue, size.width)
+                    alpha = if (beat.floatValue == 0f) 0f else 1f  // at rest: not there
+                }
+                .drawBehind {
+                    val h = half(size.width)
+                    drawRect(band(0f, h, light.copy(alpha = 0f), light), topLeft = Offset(-h, 0f), size = Size(2 * h, size.height), blendMode = BlendMode.SrcAtop)
+                },
+        )
+    }
 }
 
 /**
  * A dot that breathes: a soft ring swells out of it and fades while the dot
- * itself dims a little and comes back. Still in snapshots (LocalShimmer
- * false). The ring is drawn outside the dot's bounds: it takes no room.
+ * itself dims a little and comes back; then it rests until the next beat
+ * (Beat.kt). The ring is drawn outside the dot's bounds: it takes no room.
  */
 @Composable
 fun PulseDot(color: Color, modifier: Modifier = Modifier, size: Dp = 8.dp) {
-    val animate = LocalShimmer.current
-    Box(modifier.size(size), contentAlignment = androidx.compose.ui.Alignment.Center) {
-        if (!animate) {
-            Box(Modifier.size(size).clip(CircleShape).background(color))
+    val beat = rememberBeat()
+    Box(modifier.size(size)) {
+        val dot = Modifier.size(size).clip(CircleShape).background(color)
+        if (beat == null) {
+            Box(dot)
             return@Box
         }
-        val t = rememberInfiniteTransition(label = "pulse")
-        // Read only in the layers' blocks: the dot redraws, nothing recomposes.
-        val p = t.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(tween(PULSE_MS, easing = LinearEasing), RepeatMode.Restart),
-            label = "pulse",
+        // Read only in the layers' blocks: two layers change, nothing is drawn anew.
+        Box(
+            Modifier.graphicsLayer {
+                val ring = FastOutSlowInEasing.transform(beat.floatValue)
+                scaleX = 1f + 1.3f * ring
+                scaleY = 1f + 1.3f * ring
+                alpha = 0.45f * (1f - ring)  // at rest it lies under the dot
+            }.then(dot),
         )
         Box(
-            Modifier
-                .size(size)
-                .graphicsLayer {
-                    val ring = FastOutSlowInEasing.transform(p.value)
-                    scaleX = 1f + 1.3f * ring
-                    scaleY = 1f + 1.3f * ring
-                    alpha = 0.45f * (1f - ring)
-                }
-                .clip(CircleShape)
-                .background(color),
-        )
-        Box(
-            Modifier
-                .size(size)
-                .graphicsLayer {
-                    val breath = sin(PI.toFloat() * p.value) // 0 → 1 → 0 over a pulse
-                    scaleX = 1f - 0.12f * breath
-                    scaleY = 1f - 0.12f * breath
-                    alpha = 1f - 0.3f * breath
-                }
-                .clip(CircleShape)
-                .background(color),
+            Modifier.graphicsLayer {
+                val breath = sin(PI.toFloat() * beat.floatValue) // 0 → 1 → 0 over a beat
+                scaleX = 1f - 0.12f * breath
+                scaleY = 1f - 0.12f * breath
+                alpha = 1f - 0.3f * breath
+            }.then(dot),
         )
     }
 }

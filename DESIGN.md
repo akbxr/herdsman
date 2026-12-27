@@ -59,7 +59,7 @@ Herd                          Agent (tap a row)
 │ T  Fix the nav bar    ⋮ │   │ › Ran 6 commands        │
 │    tego · Tab 1         │   │ [▦][▦][▦▶]              │
 │ ✓ Ready to review     ⌄ │   │ The answer, plain text  │
-│ O  api refactor       ⋮ │   │ (Esc)(continue)(yes)    │
+│ O  api refactor       ⋮ │   │                         │
 │ ◑ Working             ⌄ │   │ ╭─────────────────────╮ │
 │                         │   │ │ Message, @files…    │ │
 │ (⌕ ▭ …)             (+) │   │ │ +  Opus · high ⌄  ↑ │ │
@@ -72,7 +72,8 @@ window, more, and the one filled button, New.
 
 In the chat, only you have a bubble. Answers are the page. Tool runs say what
 they did in words and fold to one line; a failed call shows its result without
-asking.
+asking. Nothing sits over the message box but the agent's work: quick replies
+were there, and only took room.
 
 ## Pictures and videos
 
@@ -86,17 +87,24 @@ conversation's, and a short video plays again from its start.
 
 An agent opens on its chat, a shell on its terminal. That is the terminal
 itself: the same bytes the Mac's Herdr gets, drawn by xterm.js in the Mac's
-colors, and the phone's keyboard typing into it. Around it, only what a phone keyboard lacks
-(Esc, Tab, sticky Ctrl, arrows, Enter, Paste) and one plain line saying whose
-size it has, because the program reflows when the phone takes over and that
-should never be a surprise.
+colors, and the phone's keyboard typing into it. Around it, only what a phone
+keyboard lacks (Esc, Tab, sticky Ctrl, arrows, Enter, Paste) and one plain line
+saying whose size it has, because the program reflows when the phone takes over
+and that should never be a surprise.
+
+Nothing of it is cut off: a pane wider than the phone shrinks until all its
+columns show, too small to read long but enough to see what goes on. Full
+screen turns it sideways, alone, at a size to read.
 
 ## Signature
 
 The ear tags, and one motion tied to them: a tag that turns yellow swings
 once on its hole, the way a tag moves when the animal turns its head. Else
 only what is still going moves: a working agent's dot, a light over what
-runs. With animations turned off in Android settings it does not swing.
+runs. These share one slow beat (Beat.kt): a short move in a few pictures,
+then a rest, never an endless animation, which draws the whole screen on
+every frame. With animations turned off in Android settings nothing swings
+or moves; in battery saver the dots and lights stand still.
 
 ## Copy
 

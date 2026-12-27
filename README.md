@@ -118,12 +118,15 @@ Pictures and videos show in the chat: the ones you send, the ones the
 agent's tools look at (a screenshot it reads), and the files its answers name
 (`out/final.mp4`, or just `final.mp4` when the conversation had it before).
 Tap one for the whole screen, swipe to the others, pinch to zoom. Videos play
-from the Mac while they load. Their stills need `ffmpeg` on the Mac; without it
-Quick Look makes them. On another machine, only files named by their full path
+from the Mac while they load. A heavy one (over 12 MB and 6 Mbit/s) comes as a
+lighter 720p stream, made in the Mac's video chip while you watch; on the Mac's
+own network it plays as it is. The stream needs `ffmpeg` on the Mac
+(`brew install ffmpeg`), and so do the stills, else Quick Look makes those. On
+another machine, only files named by their full path
 and up to 6 MB show.
 
-The message box completes `/` commands and skills, and `@` files. Esc stops
-the agent, and quick replies (continue, yes, /compact) are one tap.
+The message box completes `/` commands and skills, and `@` files. While the
+agent works, ■ beside Send stops it.
 
 **Model and thinking.** For tego and Claude Code, the message box shows
 the model and thinking level. Change them there while the
@@ -142,7 +145,9 @@ instead.
 
 **Terminal.** The live terminal, drawn with xterm.js, with a key bar for Esc,
 Tab, Ctrl, arrows and Paste. Once you type on the phone, the program
-reflows to the phone's size. Typing on the Mac takes it back.
+reflows to the phone's size. Typing on the Mac takes it back. A herdr CLI pane
+keeps the Mac's size and shows whole: pinch to read it closer, or tap Full
+screen to see it sideways.
 
 **Screen.** A picture of the Herdr window every 3 s, with the Mac's tabs and
 Next layout. It opens from the bar at the bottom of the herd.

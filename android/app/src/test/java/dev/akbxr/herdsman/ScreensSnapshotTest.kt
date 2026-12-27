@@ -351,12 +351,13 @@ class ScreensSnapshotTest {
     }
 
     private val fakeImages = object : ChatImages {
-        val shots = mapOf(
+        // Not in the constructor: Paparazzi has Android's graphics ready only once a test runs.
+        val shots by lazy { mapOf(
             "shot" to fakeShot(640, 400, 0xFF7AA2F7.toInt()),
             "phone1" to fakeShot(288, 640, 0xFFE0AF68.toInt()),
             "phone2" to fakeShot(288, 640, 0xFF9ECE6A.toInt()),
             "wide" to fakeShot(1280, 720, 0xFFBB9AF7.toInt()),
-        )
+        ) }
         override fun cached(id: String, px: Int) = shots[id]
         override suspend fun load(id: String, px: Int): Bitmap? = shots[id] ?: awaitCancellation()  // others: still loading
     }

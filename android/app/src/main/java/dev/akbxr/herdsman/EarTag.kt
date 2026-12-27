@@ -1,9 +1,7 @@
 package dev.akbxr.herdsman
 
-import android.provider.Settings
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.keyframes
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -32,6 +30,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 
 fun State.tagColor(): Color = when (this) {
     State.NeedsYou -> Ink.yellow
@@ -118,15 +117,13 @@ private val Mark = Color(0xFF2E313B)  // a tag at rest
 private fun Tag(agent: Agent, width: Dp, color: Color, modifier: Modifier = Modifier, stamp: @Composable () -> Unit) {
     val angle = remember(agent.terminal) { Animatable(0f) }
     val context = LocalContext.current
-    val animationsOn = remember {
-        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
-    }
+    val swings = remember { animationsOn(context) }
     LaunchedEffect(agent.state) {
         // Swing only on a change to "needs you" seen while the app is open,
         // not for a tag that already needed you when it first showed.
         val before = seen[agent.terminal]
         seen[agent.terminal] = agent.state
-        if (agent.state == State.NeedsYou && animationsOn && before != null && before != State.NeedsYou) {
+        if (agent.state == State.NeedsYou && swings && before != null && before != State.NeedsYou) {
             angle.animateTo(0f, keyframes {
                 durationMillis = 1100
                 16f at 140
@@ -147,22 +144,25 @@ private fun Tag(agent: Agent, width: Dp, color: Color, modifier: Modifier = Modi
                 transformOrigin = TransformOrigin(0.5f, (NECK_W / 2) / HEIGHT)
             },
     ) {
-        Canvas(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().drawWithCache {
             val w = size.width
             val h = size.height
-            drawPath(tagPath(w, h), color)
-            // Molded rim: a faint inset line around the body, like pressed plastic.
-            if (width >= 40.dp) {
-                val inset = w * 0.075f
-                drawRoundRect(
-                    color = Color.Black.copy(alpha = 0.14f),
-                    topLeft = Offset(inset, w * BODY_TOP + inset),
-                    size = Size(w - inset * 2, h - w * BODY_TOP - inset * 2),
-                    cornerRadius = CornerRadius(w * 0.13f),
-                    style = Stroke(width = w * 0.025f),
-                )
+            val tag = tagPath(w, h)  // cut once per size, not on every draw
+            onDrawBehind {
+                drawPath(tag, color)
+                // Molded rim: a faint inset line around the body, like pressed plastic.
+                if (width >= 40.dp) {
+                    val inset = w * 0.075f
+                    drawRoundRect(
+                        color = Color.Black.copy(alpha = 0.14f),
+                        topLeft = Offset(inset, w * BODY_TOP + inset),
+                        size = Size(w - inset * 2, h - w * BODY_TOP - inset * 2),
+                        cornerRadius = CornerRadius(w * 0.13f),
+                        style = Stroke(width = w * 0.025f),
+                    )
+                }
             }
-        }
+        })
         // The stamp, centered in the body, below the neck.
         Box(
             Modifier.align(Alignment.BottomCenter).size(width, width * (HEIGHT - BODY_TOP)),

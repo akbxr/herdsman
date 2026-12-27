@@ -170,8 +170,17 @@ fun WorkSheet(work: ChatWork, agentName: String, onDismiss: () -> Unit) {
         contentColor = Ink.text,
         dragHandle = { Box(Modifier.padding(top = 10.dp, bottom = 6.dp).width(36.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Ink.rule)) },
     ) {
-        // Running subagents' time goes on while it is open.
-        val now by produceState(System.currentTimeMillis()) { while (true) { delay(1000); value = System.currentTimeMillis() } }
+        // Running subagents' time goes on while it is open and seen: by the
+        // second in the first minute, then as its minutes do.
+        val onScreen = rememberOnScreen()
+        val since = work.agents.filter { it.state == "running" && it.started > 0 }.maxOfOrNull { it.started }
+        val now by produceState(System.currentTimeMillis(), since, onScreen) {
+            value = System.currentTimeMillis()
+            while (since != null && onScreen) {
+                delay(if (value - since < 60_000) 1000 else 5000)
+                value = System.currentTimeMillis()
+            }
+        }
         WorkSheetContent(work, agentName, now, Modifier.navigationBarsPadding())
     }
 }
