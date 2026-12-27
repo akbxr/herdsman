@@ -4,9 +4,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.DataInputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -403,6 +409,26 @@ class Api(val routes: Routes) {
         val light = MediaStream("$at/api/play.m3u8?id=${enc(m.id)}", auth, light = true)
         return if (m.heavy && !Routes.isLocal(base)) listOf(light, file) else listOf(file, light)
     }
+
+    /** When each frame of a video of the chat shows (Frames.kt). */
+    suspend fun frameTimes(id: String): FrameTimes? = FrameTimes.from(call("/api/frames?id=" + enc(id)))
+
+    /** Frames cut from a video, each a JPEG with its length before it. Given up, the Mac stops too. */
+    fun frames(id: String, b: Batch): Flow<ByteArray> = channelFlow {
+        anyRoute { base ->
+            val q = "id=" + enc(id) + "&n=${b.n}&count=${b.count}" + (if (b.back) "&back=1" else "") + if (b.now) "" else "&ahead=1"
+            val c = open("/api/frames?$q", "GET", 30_000, base)
+            val watch = launch { try { awaitCancellation() } finally { c.disconnect() } }  // ends a read that waits
+            try {
+                if (c.responseCode >= 400) throw ApiError("The Mac couldn't cut this frame.")
+                DataInputStream(c.inputStream.buffered(64 * 1024)).use { from ->
+                    repeat(b.count) { send(ByteArray(from.readInt()).also(from::readFully)) }
+                }
+            } finally {
+                watch.cancel()
+            }
+        }
+    }.flowOn(Dispatchers.IO)
 
     /** "/" in the message box: the agent's commands, custom commands and skills. */
     suspend fun commands(terminal: String): List<Command> {

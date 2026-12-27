@@ -71,6 +71,9 @@ type chatImage struct {
 	key   string   // with line: its blob's hash, or its base64 text's
 	w, h  int      // in pixels, 0 unknown
 	ms    int64    // a video's length
+
+	fps    float64 // a video's frames in a second, on average (frames.go)
+	frames int     // and how many there are, 0 unknown
 }
 
 // lru: values by key, each with a cost, the least recently used dropped
@@ -246,6 +249,7 @@ func imageFile(p string) (*chatImage, error) {
 		return nil, errors.New("not a picture or a video")
 	case isVideo(img.mime):
 		img.w, img.h, img.ms = videoInfo(f, img.size)
+		img.fps, img.frames = frameRate(f, img.size)
 	default:
 		if img.w, img.h = imageDims(head[:n]); img.w == 0 { // a JPEG's size may come after its EXIF
 			more := make([]byte, min(img.size, 1<<20))

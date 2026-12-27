@@ -173,6 +173,7 @@ fun ChatView(
     onAnswer: (String) -> Unit,
     onOption: (String) -> Unit = {},
     onOpenTerminal: () -> Unit,
+    onMarked: ((Marked) -> Unit)? = null,  // a picture or a frame drawn on, for the message box
 ) {
     val atBottom by remember(list) {
         derivedStateOf {
@@ -216,7 +217,7 @@ fun ChatView(
     }
     val keys = remember(items) { chatKeys(items) }
     var viewing by remember { mutableStateOf<ChatMedia?>(null) }
-    viewing?.let { m -> MediaViewer(remember(items) { items.flatMap { it.media }.distinctBy { it.id } }, m) { viewing = null } }
+    viewing?.let { m -> MediaViewer(remember(items) { items.flatMap { it.media }.distinctBy { it.id } }, m, onMarked) { viewing = null } }
     val open = { m: ChatMedia -> viewing = m }
     Box(modifier) {
         LazyColumn(

@@ -83,6 +83,11 @@ names is large, over its file's name. The Mac sends each one's size with the
 chat, so nothing moves when it loads. The viewer goes through all of the
 conversation's, and a short video plays again from its start.
 
+A paused video is a picture to judge: nothing lies over it, and the keys under
+it go frame by frame. Marks are red, yellow or cyan with a dark edge, so they
+show on any picture. A marked picture goes to the message box, never by itself
+to the agent.
+
 ## The terminal
 
 An agent opens on its chat, a shell on its terminal. That is the terminal

@@ -186,6 +186,7 @@ func main() {
 	mux.HandleFunc("GET /api/image", s.auth(s.image))          // a picture in the conversation (chatimage.go)
 	mux.HandleFunc("GET /api/play.m3u8", s.auth(s.playList))   // a heavy video, lighter while it is watched (play.go)
 	mux.HandleFunc("GET /api/play.ts", s.auth(s.playPiece))
+	mux.HandleFunc("GET /api/frames", s.auth(s.frames))        // frames of a video, one by one (frames.go)
 	mux.HandleFunc("GET /api/media", s.auth(s.media))          // a picture or video whole, with ranges (chatmedia.go)
 	mux.HandleFunc("GET /api/prompt", s.auth(s.promptHandler)) // the menu a waiting agent shows
 	mux.HandleFunc("GET /api/changes", s.auth(s.changes))      // git status and diff of the agent's folder
@@ -356,7 +357,7 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func logRequests(h http.Handler) http.Handler {
 	// The phone polls these all the time; log them only when they fail.
-	quiet := map[string]bool{"/api/state": true, "/api/events": true, "/api/read": true, "/api/shot": true, "/api/chat": true, "/api/image": true, "/api/media": true, "/api/play.m3u8": true, "/api/play.ts": true, "/api/commands": true, "/api/files": true, "/api/prompt": true, "/api/changes": true}
+	quiet := map[string]bool{"/api/state": true, "/api/events": true, "/api/read": true, "/api/shot": true, "/api/chat": true, "/api/image": true, "/api/media": true, "/api/play.m3u8": true, "/api/play.ts": true, "/api/frames": true, "/api/commands": true, "/api/files": true, "/api/prompt": true, "/api/changes": true}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}

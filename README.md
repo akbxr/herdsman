@@ -118,12 +118,16 @@ Pictures and videos show in the chat: the ones you send, the ones the
 agent's tools look at (a screenshot it reads), and the files its answers name
 (`out/final.mp4`, or just `final.mp4` when the conversation had it before).
 Tap one for the whole screen, swipe to the others, pinch to zoom. Videos play
-from the Mac while they load. A heavy one (over 12 MB and 6 Mbit/s) comes as a
-lighter 720p stream, made in the Mac's video chip while you watch; on the Mac's
-own network it plays as it is. The stream needs `ffmpeg` on the Mac
-(`brew install ffmpeg`), and so do the stills, else Quick Look makes those. On
-another machine, only files named by their full path
-and up to 6 MB show.
+from the Mac while they load, also at half or quarter speed; paused, an MP4 or
+MOV goes one exact frame back or on. A heavy one (over 12 MB and 6 Mbit/s)
+comes as a lighter 720p stream, made in the Mac's video chip while you watch;
+on the Mac's own network it plays as it is, and single frames are always the
+original's. The stream and the frames need `ffmpeg` on the Mac (`brew install
+ffmpeg`), and so do the stills, else Quick Look makes those. On another
+machine, only files named by their full path and up to 6 MB show.
+
+The pencil draws on a picture or a frame and puts it in the message box, with
+a line that says which file and frame it is; you add your comment and send it.
 
 The message box completes `/` commands and skills, and `@` files. While the
 agent works, ■ beside Send stops it.

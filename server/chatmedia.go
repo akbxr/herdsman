@@ -49,6 +49,11 @@ type ChatMedia struct {
 	// A video that doesn't come as fast as it plays, from afar: better played
 	// from /api/play.m3u8 (play.go).
 	Heavy bool `json:"heavy,omitempty"`
+	// A video whose frames can be gone through one by one (frames.go): how many
+	// there are, and in a second on average.
+	FPS    float64 `json:"fps,omitempty"`
+	Frames int     `json:"frames,omitempty"`
+	Path   string  `json:"path,omitempty"` // the file as the agent wrote it, when that is more than its name
 }
 
 const (
@@ -176,34 +181,7 @@ func imageDims(head []byte) (int, int) {
 // videoInfo: the size and length an MP4 or MOV says in its header; zeros
 // for another kind or a header it doesn't find.
 func videoInfo(f io.ReaderAt, size int64) (w, h int, ms int64) {
-	var moov []byte
-	for at, n := int64(0), 0; at+8 <= size && n < 64; n++ {
-		var hd [16]byte
-		if k, _ := f.ReadAt(hd[:], at); k < 8 {
-			return
-		}
-		box, head := int64(binary.BigEndian.Uint32(hd[:])), int64(8)
-		if box == 1 {
-			box, head = int64(binary.BigEndian.Uint64(hd[8:])), 16
-		} else if box == 0 {
-			box = size - at
-		}
-		if box < head {
-			return
-		}
-		if string(hd[4:8]) == "moov" {
-			if box > 32<<20 {
-				return
-			}
-			moov = make([]byte, box-head)
-			if k, _ := f.ReadAt(moov, at+head); k < len(moov) {
-				return
-			}
-			break
-		}
-		at += box
-	}
-	eachBox(moov, func(kind string, b []byte) {
+	eachBox(readMoov(f, size), func(kind string, b []byte) {
 		switch kind {
 		case "mvhd":
 			var scale, dur uint64
@@ -236,6 +214,37 @@ func videoInfo(f io.ReaderAt, size int64) (w, h int, ms int64) {
 		}
 	})
 	return
+}
+
+// readMoov: the header of an MP4 or MOV; nil when it isn't found.
+func readMoov(f io.ReaderAt, size int64) []byte {
+	for at, n := int64(0), 0; at+8 <= size && n < 64; n++ {
+		var hd [16]byte
+		if k, _ := f.ReadAt(hd[:], at); k < 8 {
+			return nil
+		}
+		box, head := int64(binary.BigEndian.Uint32(hd[:])), int64(8)
+		if box == 1 {
+			box, head = int64(binary.BigEndian.Uint64(hd[8:])), 16
+		} else if box == 0 {
+			box = size - at
+		}
+		if box < head {
+			return nil
+		}
+		if string(hd[4:8]) == "moov" {
+			if box > 32<<20 {
+				return nil
+			}
+			moov := make([]byte, box-head)
+			if k, _ := f.ReadAt(moov, at+head); k < len(moov) {
+				return nil
+			}
+			return moov
+		}
+		at += box
+	}
+	return nil
 }
 
 // eachBox: the boxes in an MP4 box's body.
@@ -277,6 +286,7 @@ func (s *imageStore) media(id, name string) (ChatMedia, bool) {
 	if img.path != "" {
 		m.Name, m.Size = path.Base(img.path), img.size
 		m.Heavy = isVideo(img.mime) && img.heavy()
+		m.FPS, m.Frames = img.steps()
 	}
 	return m, true
 }
@@ -637,7 +647,7 @@ func (b *chatBuilder) answer(text string) ChatItem {
 		}
 		if id := b.find(p); id != "" {
 			if m, ok := images.media(id, path.Base(p)); ok {
-				it.show(m)
+				it.show(m.as(p))
 			}
 			b.saw([]string{b.pathOf(id)})
 		}
@@ -683,7 +693,7 @@ func (b *chatBuilder) shown(call toolCall, pics []mediaBlock, failed bool) (out 
 		if !failed && (videoExts[strings.ToLower(path.Ext(name))] || len(pics) == 0 && viewTools[strings.ToLower(call.name)]) {
 			if id := b.find(call.file); id != "" {
 				if m, ok := images.media(id, name); ok {
-					return []ChatMedia{m}
+					return []ChatMedia{m.as(call.file)}
 				}
 			}
 		}
@@ -691,7 +701,7 @@ func (b *chatBuilder) shown(call toolCall, pics []mediaBlock, failed bool) (out 
 	for _, p := range pics {
 		if id := b.mediaID(p); id != "" {
 			if m, ok := images.media(id, name); ok {
-				out = append(out, m)
+				out = append(out, m.as(call.file))
 			}
 		}
 	}

@@ -69,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -131,6 +132,7 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
     var more by remember { mutableStateOf(false) }
     var attachMenu by remember { mutableStateOf(false) }
     val attachments = remember { mutableStateListOf<Attachment>() }
+    var writing by remember { mutableIntStateOf(0) }  // counts on when the message box takes the keyboard (Markup.kt)
     val scope = rememberCoroutineScope()
     val controller = remember(terminal) { TerminalController(context) { status = it } }
     controller.onCtrlUsed = { ctrl = false }
@@ -609,6 +611,8 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
                     }
                 },
                 onOpenTerminal = { userMode = "terminal" },
+                // A picture or a frame marked in the viewer: attached, and the cursor after its line.
+                onMarked = { m -> add(listOf(m.uri)); setMessage(withMarked(field.text, m.line)); refused = false; writing++ },
             )
             chat?.work?.shown(chat?.status?.state)?.let { w ->
                 WorkBar(w, onOpen = { workOpen = true }, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
@@ -617,7 +621,7 @@ fun AgentScreen(api: Api, terminal: String, agent: Agent?, appScope: CoroutineSc
         link = link,
         onOpenTailscale = { Net.openTailscale(context); Unit }.takeIf { Net.hasTailscale(context) },
         terminal = terminal, agent = agent, status = status, ctrl = ctrl, problem = problem ?: chatProblem,
-        message = message, onMessage = { setMessage(it); refused = false },
+        message = message, onMessage = { setMessage(it); refused = false }, writing = writing,
         field = field, onField = { if (it.text != field.text) refused = false; field = it },
         attachments = attachments, sending = sending, refused = refused,
         onBack = onBack,
@@ -669,6 +673,7 @@ private fun update(list: MutableList<Attachment>, id: Long, change: (Attachment)
 
 /** Name, size and type of a picked file. */
 private fun describe(context: Context, uri: Uri): Attachment {
+    if (uri.scheme == "file") return markedAttachment(uri)
     var name = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
     var size = -1L
     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
@@ -682,6 +687,7 @@ private fun describe(context: Context, uri: Uri): Attachment {
 }
 
 private fun thumbnail(context: Context, a: Attachment): Bitmap? = runCatching {
+    if (a.uri.scheme == "file") return markedThumb(a.uri)
     if (!a.mime.startsWith("image/") && !a.mime.startsWith("video/")) return null
     if (Build.VERSION.SDK_INT >= 29) return context.contentResolver.loadThumbnail(a.uri, Size(160, 160), null)
     if (!a.mime.startsWith("image/")) return null
@@ -714,6 +720,7 @@ fun AgentContent(
     changesSlot: @Composable () -> Unit = {},
     field: TextFieldValue? = null,                  // the box's text and cursor; null: message, cursor at its end
     onField: ((TextFieldValue) -> Unit)? = null,
+    writing: Int = 0,                               // counts on: the cursor goes there and the keyboard comes up
     link: Link = Link.Up,
     onOpenTailscale: (() -> Unit)? = null,
     terminal: String,
@@ -878,7 +885,7 @@ fun AgentContent(
                 textStyle = Type.body.copy(color = Ink.text),
                 cursorBrush = SolidColor(Ink.text),
                 maxLines = 6,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().focusRequester(rememberWriting(writing)),
                 decorationBox = { inner ->
                     Box(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 6.dp)) {
                         if (message.isEmpty()) Text("Message, @files, /commands", style = Type.body, color = Ink.dust, maxLines = 1)

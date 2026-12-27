@@ -45,8 +45,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.IOException
 
 /** Pixels on the longer side: among others, on its own in the chat, and in the viewer. */
 const val THUMB_PX = 640
@@ -56,16 +59,25 @@ const val FULL_PX = 2048
 /**
  * A picture or a video in the conversation: yours, one a tool looked at, or
  * a file an answer names. [w]×[h]: its size, 0 not known; [ms]: a video's
- * length; [heavy]: its file doesn't come as fast as it plays, from afar.
+ * length; [heavy]: its file doesn't come as fast as it plays, from afar;
+ * [fps]: a video's frames in a second, on average, 0 when they can't be gone
+ * through one by one; [frames]: how many there are; [path]: the file as the
+ * agent wrote it, when that says more than its name.
  */
-data class ChatMedia(val id: String, val video: Boolean = false, val name: String = "", val w: Int = 0, val h: Int = 0, val ms: Long = 0, val heavy: Boolean = false) {
+data class ChatMedia(
+    val id: String, val video: Boolean = false, val name: String = "", val w: Int = 0, val h: Int = 0, val ms: Long = 0, val heavy: Boolean = false,
+    val fps: Double = 0.0, val frames: Int = 0, val path: String = "",
+) {
     companion object {
         /** An item's media; from a Mac before it sent them, the pictures of your messages. */
         fun listFrom(item: JSONObject): List<ChatMedia> {
             item.optJSONArray("media")?.let { a ->
                 return (0 until a.length()).map { i ->
                     val m = a.getJSONObject(i)
-                    ChatMedia(m.getString("id"), m.optString("kind") == "video", m.optString("name"), m.optInt("w"), m.optInt("h"), m.optLong("ms"), m.optBoolean("heavy"))
+                    ChatMedia(
+                        m.getString("id"), m.optString("kind") == "video", m.optString("name"), m.optInt("w"), m.optInt("h"), m.optLong("ms"), m.optBoolean("heavy"),
+                        m.optDouble("fps", 0.0), m.optInt("frames"), m.optString("path"),
+                    )
                 }
             }
             return item.optJSONArray("images")?.let { a -> (0 until a.length()).map { ChatMedia(a.getString(it)) } } ?: emptyList()
@@ -89,6 +101,10 @@ interface ChatImages {
     suspend fun load(id: String, px: Int): Bitmap?
     /** Where a video can be played from, the best first. */
     fun streams(m: ChatMedia): List<MediaStream> = emptyList()
+    /** When each frame of a video shows; null: the Mac can't say. */
+    suspend fun frameTimes(id: String): FrameTimes? = null
+    /** Frames of a video cut on the Mac, as JPEGs, one after another. */
+    fun frames(id: String, batch: Batch): Flow<ByteArray> = emptyFlow()
 }
 
 val LocalChatImages = staticCompositionLocalOf<ChatImages?> { null }
@@ -109,6 +125,14 @@ class ChatImageLoader(private val api: Api) : ChatImages {
     }
 
     override fun streams(m: ChatMedia) = api.mediaStreams(m)
+
+    override suspend fun frameTimes(id: String): FrameTimes? = try {
+        api.frameTimes(id)
+    } catch (e: IOException) {
+        null
+    }
+
+    override fun frames(id: String, batch: Batch) = api.frames(id, batch)
 }
 
 /** Decodes at the smallest power-of-two step that keeps [maxPx] on the longer side. */
