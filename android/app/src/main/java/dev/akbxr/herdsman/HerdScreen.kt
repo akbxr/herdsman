@@ -663,23 +663,31 @@ fun NotificationsRow(on: Boolean, onChange: (Boolean) -> Unit) {
     )
 }
 
-/** What the bell offers: turning notifications off, and the background setting. */
+/** What the bell offers: turning notifications off, the result's picture, and the background setting. */
 @Composable
 fun NotificationsSheet(onTurnOff: () -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
+    val pairing = remember { Pairing(context) }
     val unrestricted = remember { Watch.unrestricted(context) }
+    var pictures by remember { mutableStateOf(pairing.notifyPictures) }
     ActionSheet(
         title = "Notifications are on",
         subtitle = "You'll hear when an agent needs you, finishes or fails, with the app closed.",
         onDismiss = onDismiss,
-        actions = listOfNotNull(
-            if (!unrestricted) SheetAction("Let it run in the background", "So Android doesn't stop it while the phone sleeps") {
-                onDismiss(); Watch.askUnrestricted(context)
-            } else null,
-            SheetAction("Turn off notifications", danger = true) { onDismiss(); onTurnOff() },
+        actions = notificationMenu(
+            unrestricted, pictures,
+            onUnrestrict = { onDismiss(); Watch.askUnrestricted(context) },
+            onPictures = { pictures = !pictures; pairing.notifyPictures = pictures },
+            onTurnOff = { onDismiss(); onTurnOff() },
         ),
     )
 }
+
+fun notificationMenu(unrestricted: Boolean, pictures: Boolean, onUnrestrict: () -> Unit, onPictures: () -> Unit, onTurnOff: () -> Unit) = listOfNotNull(
+    if (!unrestricted) SheetAction("Let it run in the background", "So Android doesn't stop it while the phone sleeps", run = onUnrestrict) else null,
+    SheetAction("Show the result's picture", "When an agent finishes: the last picture or video of its work", on = pictures, run = onPictures),
+    SheetAction("Turn off notifications", danger = true, run = onTurnOff),
+)
 
 /** The notifications setting as shown, without Android (also for snapshots). */
 @Composable

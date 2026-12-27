@@ -14,11 +14,14 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -46,8 +49,8 @@ val PROGRAMS = listOf(
     Program("Pi", listOf("pi")),
 )
 
-/** One row of a sheet: an action, said as what it does. */
-data class SheetAction(val label: String, val detail: String? = null, val danger: Boolean = false, val run: () -> Unit)
+/** One row of a sheet: an action, said as what it does. [on]: a setting that is on or off, and [run] turns it. */
+data class SheetAction(val label: String, val detail: String? = null, val danger: Boolean = false, val on: Boolean? = null, val run: () -> Unit)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,13 +79,25 @@ fun ActionSheetContent(title: String, subtitle: String?, actions: List<SheetActi
                 Modifier
                     .fillMaxWidth()
                     .heightIn(min = 52.dp)
-                    .clickable(role = Role.Button) { a.run() }
+                    .then(
+                        if (a.on == null) Modifier.clickable(role = Role.Button) { a.run() }
+                        else Modifier.toggleable(a.on, role = Role.Switch) { a.run() },
+                    )
                     .padding(horizontal = 24.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(a.label, style = Type.body.copy(fontWeight = Type.label.fontWeight), color = if (a.danger) Ink.red else Ink.text)
                     a.detail?.let { Text(it, style = Type.small, color = Ink.dust) }
+                }
+                if (a.on != null) {
+                    Spacer(Modifier.width(16.dp))
+                    Switch(
+                        a.on, onCheckedChange = null,  // the whole row turns it
+                        colors = SwitchDefaults.colors(
+                            uncheckedThumbColor = Ink.dust, uncheckedTrackColor = Ink.night, uncheckedBorderColor = Ink.dust,
+                        ),
+                    )
                 }
             }
         }

@@ -88,6 +88,11 @@ it go frame by frame. Marks are red, yellow or cyan with a dark edge, so they
 show on any picture. A marked picture goes to the message box, never by itself
 to the agent.
 
+The notification of a finished agent shows its result, whole: Android cuts off
+what is too high, so a tall picture gets clear room at its sides. It comes
+without a second sound, and only from the turn that just ended. No picture is
+better than an old one.
+
 ## The terminal
 
 An agent opens on its chat, a shell on its terminal. That is the terminal

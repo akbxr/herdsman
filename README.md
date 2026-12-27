@@ -163,6 +163,11 @@ allow it to run in the background. On Xiaomi, POCO and Redmi also turn on
 Autostart and set Battery saver to No restrictions, or HyperOS kills it. A
 plain shell sends no statuses, so it never notifies.
 
+When an agent finishes, the last picture or video its answer names (or else
+the last one it looked at) since your last message joins the notification a
+moment later, about 70 KB. The bell in the herd's header turns that off. A lock
+screen that hides sensitive content shows only that the agent finished.
+
 ## Releases
 
 Commit messages follow [Conventional

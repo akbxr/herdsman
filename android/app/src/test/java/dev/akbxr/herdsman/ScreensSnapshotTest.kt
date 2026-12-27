@@ -859,6 +859,15 @@ class ScreensSnapshotTest {
         }
     }
 
+    @Test fun notificationMenu() = paparazzi.snapshot {
+        HerdrTheme {
+            SheetFrame {
+                ActionSheetContent("Notifications are on", "You'll hear when an agent needs you, finishes or fails, with the app closed.", notificationMenu(false, true, {}, {}, {}))
+                ActionSheetContent("With it off", null, notificationMenu(true, false, {}, {}, {}))
+            }
+        }
+    }
+
     @Test fun paneActionsPinned() = paparazzi.snapshot {
         val agent = herd.agents[0]
         HerdrTheme {

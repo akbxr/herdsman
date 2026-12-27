@@ -419,10 +419,10 @@ class Api(val routes: Routes) {
      * scroll back. With the page this phone [had], the Mac sends what changed
      * since (ChatSync.kt), once something did; [hold]: it may wait for that.
      */
-    suspend fun chat(terminal: String, had: ChatPage?, limit: Int = CHAT_PAGE, hold: Boolean = true): Answer<ChatPage> {
+    suspend fun chat(terminal: String, had: ChatPage?, limit: Int = CHAT_PAGE, hold: Boolean = true, waitS: Int = if (hold) HOLD_S else 0): Answer<ChatPage> {
         val path = "/api/chat?terminal=" + enc(terminal) + "&limit=$limit"
         val version = had?.version.orEmpty()
-        val a = waiting(path, version, if (hold) HOLD_S else 0, timeoutMs = 30_000)
+        val a = waiting(path, version, waitS, timeoutMs = 30_000)
         val o = a.json ?: return Answer(null, version, a.heard)
         withContext(Dispatchers.Default) { chatPage(had, o, limit) }?.let { return Answer(it, it.version, a.heard) }
         // Not a change of the page this phone has: the whole of it.
@@ -431,17 +431,16 @@ class Api(val routes: Routes) {
         return Answer(page, page?.version.orEmpty(), a.heard)
     }
 
-    /** A picture of the chat, scaled down on the Mac to fit [maxSide] pixels (ChatImages.kt). */
-    suspend fun image(id: String, maxSide: Int): ByteArray = anyRoute { base -> withContext(Dispatchers.IO) {
+    /** A picture of the chat, scaled down on the Mac to fit [maxSide] pixels (ChatImages.kt); not one over [maxBytes]. */
+    suspend fun image(id: String, maxSide: Int, maxBytes: Long = Long.MAX_VALUE): ByteArray = anyRoute { base ->
         val c = open("/api/image?id=" + enc(id) + "&w=$maxSide", "GET", 30_000, base)
-        try {
+        abortable(c) {
             if (c.responseCode == 401) throw ApiError("The token was not accepted.")
             if (c.responseCode >= 400) throw ApiError("The Mac doesn't have this picture.")
+            if (c.contentLengthLong > maxBytes) throw ApiError("This picture is too big.")
             c.inputStream.use { it.readBytes() }
-        } finally {
-            c.disconnect()
         }
-    } }
+    }
 
     /**
      * Where a video of the chat plays from (MediaViewer.kt): its file, or for
@@ -850,6 +849,11 @@ class Pairing(context: Context) {
     var notify: Boolean
         get() = prefs.getBoolean("notify", false)
         set(v) = prefs.edit().putBoolean("notify", v).apply()
+
+    /** The result's picture on a finished agent's notification (ResultPicture.kt). */
+    var notifyPictures: Boolean
+        get() = prefs.getBoolean("notify-pictures", true)
+        set(v) = prefs.edit().putBoolean("notify-pictures", v).apply()
 
     /** The agent the last new task ran (NewTask.kt): picked again next time. */
     var lastAgent: String

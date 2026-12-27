@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
@@ -107,6 +108,7 @@ class WatchService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var loop: Job? = null
     private val notified = mutableMapOf<String, String>()  // terminal → "state msg" last shown
+    private val pictures = mutableMapOf<String, Job>()     // terminal → the look for its result's picture
     private lateinit var host: String
     // A network change (Tailscale back on) cuts a wait between tries short.
     private val kick = Channel<Unit>(Channel.CONFLATED)
@@ -197,6 +199,7 @@ class WatchService : Service() {
     }
 
     /** Turns one status change into a notification, or takes one away. */
+    @Synchronized
     private fun show(e: AgentEvent) {
         val nm = NotificationManagerCompat.from(this)
         val id = e.terminal.hashCode()
@@ -205,6 +208,7 @@ class WatchService : Service() {
             "blocked", "done", "error" -> {
                 if (notified[e.terminal] == key) return
                 notified[e.terminal] = key
+                pictures.remove(e.terminal)?.cancel()
                 if (Watch.appVisible || !Watch.canNotify(this)) return
                 @SuppressLint("MissingPermission")  // checked by canNotify
                 nm.notify(id, build(e))
@@ -216,16 +220,41 @@ class WatchService : Service() {
                     @SuppressLint("MissingPermission")
                     nm.notify(id, build(e, prompt))
                 }
+                // What it made, once that is here (ResultPicture.kt). Whatever goes wrong: no picture.
+                if (e.state == "done" && Pairing(this).notifyPictures) pictures[e.terminal] = scope.launch {
+                    runCatching {
+                        val picture = withTimeoutOrNull(RESULT_MS) { api?.resultPicture(e.terminal) } ?: return@launch
+                        addPicture(e, build(e, picture = picture))
+                    }
+                }
             }
             else -> {
                 // Working again, idle, cleared or ended: whatever was shown is out of date.
                 notified.remove(e.terminal)
+                pictures.remove(e.terminal)?.cancel()
                 nm.cancel(id)
             }
         }
     }
 
-    private fun build(e: AgentEvent, prompt: Prompt? = null): Notification {
+    /**
+     * [with] in place of the notification of [e], if that is still the one
+     * showing: not when the agent went on, or when you opened, answered or
+     * dismissed it meanwhile. In turn with [show], so that it can't bring back
+     * one that was just taken away.
+     */
+    @Synchronized
+    private fun addPicture(e: AgentEvent, with: Notification) {
+        val id = e.terminal.hashCode()
+        if (notified[e.terminal] != e.state + " " + e.msg || Watch.appVisible || !Watch.canNotify(this)) return
+        val showing = getSystemService(NotificationManager::class.java).activeNotifications.any {
+            it.id == id && it.notification.extras.getLong(EVENT, -1) == e.seq
+        }
+        @SuppressLint("MissingPermission")
+        if (showing) NotificationManagerCompat.from(this).notify(id, with)
+    }
+
+    private fun build(e: AgentEvent, prompt: Prompt? = null, picture: ResultPicture? = null): Notification {
         val name = e.app.ifBlank { e.terminal }
         val (channel, title, color) = when (e.state) {
             "blocked" -> Triple(Watch.CH_NEEDS, "$name needs you", 0xFFE0AF68.toInt())
@@ -260,9 +289,15 @@ class WatchService : Service() {
             .setAutoCancel(true)
             .setGroup("agents")
             .setOnlyAlertOnce(prompt != null)  // the menu's buttons come a moment later: one sound
+            .addExtras(Bundle().apply { putLong(EVENT, e.seq) })
             .apply { Answer.actions(this@WatchService, e, title, prompt).forEach(::addAction) }
+            .apply { if (picture != null) withPicture(picture, bare(channel, title, color)) }
             .build()
     }
+
+    /** Only that it finished: for a lock screen that hides what is private. */
+    private fun bare(channel: String, title: String, color: Int): Notification =
+        NotificationCompat.Builder(this, channel).setSmallIcon(R.drawable.ic_stat_tag).setColor(color).setContentTitle(title).build()
 
     private fun ongoing(text: String): Notification = NotificationCompat.Builder(this, Watch.CH_WATCH)
         .setSmallIcon(R.drawable.ic_stat_tag)
@@ -279,6 +314,9 @@ class WatchService : Service() {
         if (Watch.canNotify(this)) NotificationManagerCompat.from(this).notify(Watch.ONGOING_ID, ongoing(text))
     }
 }
+
+/** In a notification's extras: the status change it is of. */
+private const val EVENT = "event"
 
 /** Starts watching again after the phone restarts, if it was on. */
 class BootReceiver : BroadcastReceiver() {
